@@ -1,0 +1,4303 @@
+//! my-hppt-ide · Phase 1：数据闭环
+//!
+//! 左：幻灯片列表（新建 / 删除 / 切换）
+//! 中：WebView 预览（渲染与导出共用同一个渲染器）
+//! 右：AI Chat 面板（旧的属性面板已从 UI 上移除）
+//! 底：状态栏 + 保存 / 导出
+
+extern crate gpui_kit as gpui;
+
+mod model;
+mod render;
+mod store;
+
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    label::Label,
+    resizable::{h_resizable, resizable_panel, v_resizable},
+    status_bar::StatusBar,
+    *,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use gpui_webview::WebView;
+use model::Deck;
+use std::path::PathBuf;
+
+// 菜单/快捷键共用的动作（菜单项绑定 Action → 自动显示快捷键提示）
+gpui::actions!(
+    hppt,
+    [
+        NewDeck, OpenDeck, SaveDeck, SaveDeckAs, ImportMarkdown, ExportHtml, ThemeDark, ThemeLight,
+        ZoomFit, Zoom100, Zoom150, Ratio169, Ratio43, Shortcuts, About, ModelConfig,
+        NewSlide, DeleteSlide, PrevSlide, NextSlide, TogglePreview, Undo, Redo
+    ]
+);
+
+/// AI Chat 的一条消息
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatRole {
+    User,
+    Assistant,
+    /// 面板内的提示（如“已加入上下文：s1-e0”）：**不**发给模型
+    Notice,
+}
+
+#[derive(Clone)]
+struct ChatMsg {
+    role: ChatRole,
+    text: String,
+}
+
+/// 路径对话框的用途：导出 HTML / 另存为工程文件
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathDialogMode {
+    Export,
+    SaveAs,
+}
+
+// 旧右侧面板（文档/元素/放映 tab）的字段与方法保留在仓库里，但已不从 UI 调用了
+#[allow(dead_code)]
+pub struct App {
+    /// 当前工程文件路径（启动参数 / 文件选择器决定；保存与导出都跟着它）
+    deck_path: PathBuf,
+    deck: Deck,
+    current: usize,
+    dirty: bool,
+    status: SharedString,
+    webview: Entity<WebView>,
+    title_input: Entity<InputState>,
+    body_input: Entity<InputState>,
+    notes_input: Entity<InputState>,
+    css_input: Entity<InputState>,
+    js_input: Entity<InputState>,
+    /// 选中元素的 CSS 声明（`border:1px solid #38bdf8; padding:12px`）
+    style_input: Entity<InputState>,
+    /// 选中元素引用的命名样式（`card muted`）
+    classes_input: Entity<InputState>,
+    /// 定义命名样式：名字 + CSS
+    class_name_input: Entity<InputState>,
+    class_css_input: Entity<InputState>,
+    /// S6：元素步骤 / 点击行为
+    step_input: Entity<InputState>,
+    action_input: Entity<InputState>,
+    /// S6：过渡「时长ms 位移px」/ 自动播放「每步秒 停顿秒」
+    trans_input: Entity<InputState>,
+    auto_input: Entity<InputState>,
+    /// 导出对话框：目录 + 文件名
+    export_dir_input: Entity<InputState>,
+    export_name_input: Entity<InputState>,
+    /// 原生目录选择器回来后，在 render 里回填（那边才有 Window）
+    pending_export_dir: Option<String>,
+    /// 最近一次导出的文件（侧栏「在 Finder 中显示」用）
+    last_export: Option<PathBuf>,
+    /// 选中变化后需要在 render 里回填输入框（IPC 回调里拿不到 Window）
+    pending_style_sync: bool,
+    /// 预览缩放：0 = 适应窗口，否则为绝对缩放（1.0 = 100%）
+    preview_zoom: f32,
+    /// 「预览」模式：WebView 里装的是**导出 HTML 本体**（与 ⌘E 导出件完全一致），
+    /// 编辑模式装的是 preview_shell（可选中/拖拽，不放 chrome）
+    preview_mode: bool,
+    /// 下拉菜单正展开：原生 WebView 是窗口子视图，会盖住 GPUI 的菜单浮层，
+    /// 所以菜单展开期间要先把它藏起来（关闭后恢复）
+    menu_open: bool,
+    /// 弹窗正打开：同上，弹窗期间也要藏 WebView
+    dialog_open: bool,
+    /// 右侧面板当前标签：0=文档 1=元素 2=放映（旧面板；UI 已换成 AI Chat）
+    right_tab: u8,
+    /// 大模型配置（`~/.hppt-ide/config.json`）
+    ai_config: store::AiConfig,
+    /// AI Chat 消息列表
+    chat_msgs: Vec<ChatMsg>,
+    /// 配置弹窗里的四个输入框
+    cfg_base_input: Entity<InputState>,
+    cfg_key_input: Entity<InputState>,
+    cfg_model_input: Entity<InputState>,
+    cfg_sys_input: Entity<InputState>,
+    /// AI Chat 输入框
+    chat_input: Entity<InputState>,
+    /// AI Chat 是否把「工程 Schema + 当前全部 Slide」作为上下文喂给模型（面板上可开关）
+    chat_include_context: bool,
+    /// 手动加入 AI 上下文的元素 id（点选中框右上角的小圆点加入）
+    chat_ctx_elements: Vec<String>,
+    /// 撤销/重做：栈里存的是整份 Deck 快照（deck 很小，整存最简单）
+    undo_stack: Vec<Deck>,
+    redo_stack: Vec<Deck>,
+    /// 上一次提交到时间线的状态（与 `deck` 相等时无需再记）
+    history_base: Deck,
+    /// 底部「选中元素」面板：文本框的文字（可改）
+    el_text_input: Entity<TextareaState>,
+    /// 底部「选中元素」面板：X / Y / W / H（可改）
+    el_x_input: Entity<InputState>,
+    el_y_input: Entity<InputState>,
+    el_w_input: Entity<InputState>,
+    el_h_input: Entity<InputState>,
+    /// 当前外观方案：切一下即写回 `theme.mode`（编辑/预览/导出都用它）
+    preview_scheme: String,
+    /// 刚切换过工程文件：需要在 render 里重建全部输入框 + 窗口标题（那边才有 Window）
+    pending_load_sync: bool,
+    /// 预览防抖：每次改字递增，只有最新一轮才真正刷新网页
+    preview_gen: u32,
+    /// 页面里选中的元素 id（由 IPC 回传）
+    selected: Option<String>,
+    _subs: Vec<Subscription>,
+}
+
+// 旧右侧面板的 setter 目前没有 UI 入口，先保留
+#[allow(dead_code)]
+impl App {
+    fn new(window: &mut Window, cx: &mut gpui_kit::App) -> Entity<Self> {
+        window.set_window_title(&format!("my-hppt-ide v{APP_VERSION}"));
+        // 启动路径：命令行第 1 个参数（文件或目录），否则 decks/deck.hppt.json
+        let deck_path = store::resolve_start_path(std::env::args().nth(1));
+        let (deck, status) = match store::load_from(&deck_path) {
+            Ok(Some(d)) => (d, format!("已打开 {}", deck_path.display())),
+            Ok(None) => (model::new_deck(), format!("新建演示（3 页）· {}", deck_path.display())),
+            Err(e) => (model::new_deck(), format!("载入失败，已新建：{e}")),
+        };
+        let current = 0usize;
+
+        // 预览：页面只加载这一次（后面全部走 window.__ide 增量更新，不再整页重载）
+        // 页面 → Rust 走 wry 的 IPC：handler 里只把消息塞进通道，真正的处理在 GPUI task 里做
+        let shell = render::preview_shell_with_scheme(&deck, current, &deck.default_scheme());
+        let (tx, rx) = async_channel::unbounded::<String>();
+        let builder = wry::WebViewBuilder::new()
+            .with_html(shell)
+            .with_ipc_handler(move |req: wry::http::Request<String>| {
+                let _ = tx.try_send(req.body().clone());
+            });
+        let webview = cx.new(|cx| WebView::build(builder, window, cx).expect("创建 WebView 失败"));
+
+        let (title, body, notes) = match deck.slides.get(current) {
+            Some(s) => (
+                s.text_for_edit(0).to_string(),
+                s.text_for_edit(1).to_string(),
+                s.notes.clone(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+
+        let title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("幻灯片标题")
+                .default_value(title)
+        });
+        let body_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("正文")
+                .default_value(body)
+        });
+        let notes_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("演讲者备注")
+                .default_value(notes)
+        });
+        let css_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("CSS（如 .el{opacity:.9}）")
+        });
+        let js_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("JS（在预览页里执行）")
+        });
+
+        let style_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("元素样式（CSS，选中元素后编辑）")
+        });
+        let classes_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("命名样式（空格分隔，如 card muted）")
+        });
+        let class_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("类名（如 card）")
+        });
+        let class_css_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("CSS（如 border:1px solid #38bdf8; padding:24px）")
+        });
+        let step_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("步骤序号（1..50，0=起始就在）")
+        });
+        let action_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("点击行为：focus | goto s3 | toggle s1-e9")
+        });
+        let trans_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("时长ms 位移px（如 340 14）")
+                .default_value(format!(
+                    "{} {}",
+                    deck.transition.duration,
+                    deck.transition.distance
+                ))
+        });
+        let export_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("导出目录（如 /Users/me/Desktop）")
+        });
+        let export_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("文件名（如 我的演示.html）")
+        });
+        let auto_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("每步秒 页间停顿秒（如 2.0 1.5）")
+                .default_value(format!(
+                    "{} {}",
+                    deck.autoplay.default_duration, deck.autoplay.slide_delay
+                ))
+        });
+
+        let chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("给 AI 发消息…（Enter 发送，Shift+Enter 换行）")
+        });
+
+        // 底部「选中元素」面板：文本元素的文字（多行，随内容长高）
+        let el_text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .placeholder("选中文本框后在这里改文字")
+        });
+        // 底部「选中元素」面板：几何 X / Y / W / H
+        let el_x_input = cx.new(|cx| InputState::new(window, cx).placeholder("X"));
+        let el_y_input = cx.new(|cx| InputState::new(window, cx).placeholder("Y"));
+        let el_w_input = cx.new(|cx| InputState::new(window, cx).placeholder("W"));
+        let el_h_input = cx.new(|cx| InputState::new(window, cx).placeholder("H"));
+
+        let ai_config = store::load_config();
+        let cfg_base_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("接口地址，如 http://coder.devops.northking.net/v1")
+                .default_value(ai_config.base_url.clone())
+        });
+        let cfg_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API Key（sk-…）")
+                .default_value(ai_config.api_key.clone())
+        });
+        let cfg_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("模型名，如 deepseek-v4.1-flash-1017")
+                .default_value(ai_config.model.clone())
+        });
+        let cfg_sys_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("系统提示词（可选）")
+                .default_value(ai_config.system_prompt.clone())
+        });
+
+        let status: SharedString = status.into();
+
+        cx.new(|cx| {
+            // 监听页面消息：ready / select / frame / log
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(msg) = rx.recv().await {
+                    if this
+                        .update_in(cx, |app: &mut Self, window, cx| {
+                            app.on_ipc(&msg, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            let mut subs = vec![
+                cx.subscribe_in(
+                    &title_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.set_text(0, v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &body_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.set_text(1, v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &style_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_style_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &classes_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_classes_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &step_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_step_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &action_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_action_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &trans_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_trans_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &auto_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            this.apply_auto_text(v, cx);
+                        }
+                    },
+                ),
+                cx.subscribe_in(
+                    &notes_input,
+                    window,
+                    |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            let v = state.read(cx).value().to_string();
+                            if let Some(s) = this.deck.slides.get_mut(this.current) {
+                                s.notes = v;
+                            }
+                            this.dirty = true;
+                            // 备注不走预览刷新，自己记一步（防抖）
+                            this.commit_history_soon(cx);
+                            cx.notify();
+                        }
+                    },
+                ),
+            ];
+            subs.shrink_to_fit();
+
+            // AI Chat：Enter 发送（Shift+Enter 不发送）
+            subs.push(cx.subscribe_in(
+                &chat_input,
+                window,
+                |this: &mut Self, _state, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { shift, .. } = ev {
+                        if !*shift {
+                            this.send_chat(window, cx);
+                        }
+                    }
+                },
+            ));
+
+            // 底部「选中元素」面板：改文本框文字 / 改几何数字
+            subs.push(cx.subscribe_in(
+                &el_text_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_text(v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_x_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_frame(0, v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_y_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_frame(1, v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_w_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_frame(2, v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_h_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_frame(3, v, cx);
+                    }
+                },
+            ));
+
+            let preview_scheme = deck.default_scheme();
+            let history_base = deck.clone();
+            Self {
+                deck_path,
+                deck,
+                current,
+                dirty: false,
+                status,
+                webview,
+                title_input,
+                body_input,
+                notes_input,
+                css_input,
+                js_input,
+                style_input,
+                classes_input,
+                class_name_input,
+                class_css_input,
+                step_input,
+                action_input,
+                trans_input,
+                auto_input,
+                export_dir_input,
+                export_name_input,
+                pending_export_dir: None,
+                last_export: None,
+                pending_style_sync: false,
+                preview_zoom: 0.0,
+                preview_mode: false,
+                menu_open: false,
+                dialog_open: false,
+                right_tab: 0,
+                ai_config,
+                chat_msgs: Vec::new(),
+                chat_input,
+                chat_include_context: true,
+                chat_ctx_elements: Vec::new(),
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
+                history_base,
+                el_text_input,
+                el_x_input,
+                el_y_input,
+                el_w_input,
+                el_h_input,
+                cfg_base_input,
+                cfg_key_input,
+                cfg_model_input,
+                cfg_sys_input,
+                preview_scheme,
+                pending_load_sync: false,
+                preview_gen: 0,
+                selected: None,
+                _subs: subs,
+            }
+        })
+    }
+
+    // ───────────────────── 状态修改 ─────────────────────
+
+    fn set_text(&mut self, nth: usize, value: String, cx: &mut Context<Self>) {
+        if let Some(s) = self.deck.slides.get_mut(self.current) {
+            s.set_text_for_edit(nth, value);
+        }
+        self.dirty = true;
+        self.schedule_preview(cx);
+        cx.notify();
+    }
+
+    /// 防抖刷新：连续敲字时只刷新最后一次（避免每个字符都整页 load_html）
+    fn schedule_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let seq = self.preview_gen;
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(60));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| {
+                if this.preview_gen == seq {
+                    this.push_preview(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ───────────────────── 页面 → Rust（IPC） ─────────────────────
+
+    fn on_ipc(&mut self, msg: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let v: serde_json::Value = match serde_json::from_str(msg) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("ready") => {
+                // 页面就绪：把当前页 + CSS + JS 发过去
+                let css = self.deck.css.clone();
+                let js = format!(
+                    "window.__ide && window.__ide.setCss({});",
+                    serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into())
+                );
+                self.eval(&js, cx);
+                self.push_preview(cx);
+                // 不覆盖 status：载入失败等提示要留在状态栏里让用户看见
+                cx.notify();
+            }
+            Some("select") => {
+                self.selected = v
+                    .get("id")
+                    .and_then(|i| i.as_str())
+                    .map(|s| s.to_string());
+                self.pending_style_sync = true;
+                cx.notify();
+            }
+            Some("frame") => {
+                // 拖拽 / 缩放的落点：只改模型，再统一 apply 回 DOM
+                let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                let num = |k: &str| v.get(k).and_then(|n| n.as_f64()).map(|n| n as f32);
+                if let (Some(x), Some(y), Some(w), Some(h)) =
+                    (num("x"), num("y"), num("w"), num("h"))
+                {
+                    let mut changed = false;
+                    if let Some(el) = self.selected_element_mut() {
+                        if el.id == id {
+                            let f = &mut el.frame;
+                            changed = f.x != x || f.y != y || f.w != w || f.h != h;
+                            f.x = x;
+                            f.y = y;
+                            f.w = w;
+                            f.h = h;
+                        }
+                    }
+                    if changed {
+                        self.dirty = true;
+                        self.status = format!("{id} → {},{}  {}×{}", x, y, w, h).into();
+                        // 只重建 DOM，不重跑持久化脚本：否则「脚本拖 → 回写 → apply → 再拖」会自激
+                        self.push_preview_inner(false, cx);
+                    }
+                }
+                cx.notify();
+            }
+            // 预览页里按 Esc（目录关着时）→ 退出预览；导出件独立打开时没有 IPC，不受影响
+            Some("exit-preview") => {
+                if self.preview_mode {
+                    self.exit_preview(cx);
+                }
+                cx.notify();
+            }
+            // 点选中框右上角小圆点：把该元素加入 AI Chat 上下文
+            Some("ctx-add") => {
+                if let Some(id) = v.get("id").and_then(|i| i.as_str()) {
+                    let id = id.to_string();
+                    // 只接受当前页里真实存在的元素
+                    if let Some(slide) = self.deck.slides.get(self.current) {
+                        if slide.elements.iter().any(|e| e.id == id) {
+                            self.add_ctx_element(id, cx);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            Some("log") => {
+                if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                    self.status = text.to_string().into();
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// 把元素加入 AI 上下文（已在则只提示），并在聊天框里留一条 Notice
+    fn add_ctx_element(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.chat_ctx_elements.iter().any(|x| x == &id) {
+            self.chat_msgs.push(ChatMsg {
+                role: ChatRole::Notice,
+                text: format!("已在 AI 上下文中：{id}"),
+            });
+            self.status = format!("{id} 已在 AI 上下文中").into();
+            cx.notify();
+            return;
+        }
+        let brief = element_brief(&self.deck, &id);
+        self.chat_ctx_elements.push(id.clone());
+        self.chat_msgs.push(ChatMsg {
+            role: ChatRole::Notice,
+            text: format!("已加入 AI 上下文：{id}（{brief}）"),
+        });
+        self.status = format!("{id} 已加入 AI 上下文").into();
+        cx.notify();
+    }
+
+    fn selected_element(&self) -> Option<&model::Element> {        let id = self.selected.as_deref()?;
+        self.deck
+            .slides
+            .get(self.current)?
+            .elements
+            .iter()
+            .find(|e| e.id == id)
+    }
+
+    fn selected_element_mut(&mut self) -> Option<&mut model::Element> {
+        let id = self.selected.clone()?;
+        self.deck
+            .slides
+            .get_mut(self.current)?
+            .elements
+            .iter_mut()
+            .find(|e| e.id == id)
+    }
+
+    /// 元素样式输入框变了：解析 CSS 声明写进模型
+    fn apply_style_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            self.status = "先选中一个元素再改样式".into();
+            cx.notify();
+            return;
+        }
+        let (map, rejected) = model::parse_style(&text);
+        let n = map.len();
+        if let Some(el) = self.selected_element_mut() {
+            el.style = map;
+        }
+        self.dirty = true;
+        self.status = if rejected.is_empty() {
+            format!("元素样式已更新（{n} 条 CSS 声明）").into()
+        } else {
+            format!("已忽略：{}", rejected.join("、")).into()
+        };
+        self.schedule_preview(cx);
+        cx.notify();
+    }
+
+    /// 命名样式输入框变了：解析类名列表写进模型（未定义的类会被拒）
+    fn apply_classes_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            self.status = "先选中一个元素再挂样式类".into();
+            cx.notify();
+            return;
+        }
+        let names = model::parse_classes(&text);
+        let (ok, unknown): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .partition(|n| self.deck.styles.contains_key(n));
+        let n = ok.len();
+        if let Some(el) = self.selected_element_mut() {
+            el.classes = ok;
+        }
+        self.dirty = true;
+        self.status = if unknown.is_empty() {
+            format!("已挂 {n} 个样式类").into()
+        } else {
+            format!("已忽略未定义的类：{}", unknown.join("、")).into()
+        };
+        self.schedule_preview(cx);
+        cx.notify();
+    }
+
+    /// 把类名 + CSS 存成一个命名样式（定义或覆盖）
+    fn save_class(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .class_name_input
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .to_ascii_lowercase();
+        let css = self.class_css_input.read(cx).value().to_string();
+        if !model::valid_class_name(&name) {
+            self.status = "类名不合法（小写字母/数字/连字符，≤32）".into();
+            cx.notify();
+            return;
+        }
+        let (map, rejected) = model::parse_style(&css);
+        if !rejected.is_empty() {
+            self.status = format!("已忽略：{}", rejected.join("、")).into();
+            cx.notify();
+            return;
+        }
+        if map.is_empty() {
+            // 空 CSS = 删除这个类
+            self.deck.styles.remove(&name);
+            for slide in &mut self.deck.slides {
+                for el in &mut slide.elements {
+                    el.classes.retain(|c| c != &name);
+                }
+            }
+            self.status = format!("已删除样式类 .{name}").into();
+        } else {
+            let n = map.len();
+            self.deck.styles.insert(name.clone(), map);
+            self.status = format!("样式类 .{name} 已保存（{n} 条声明）").into();
+        }
+        self.dirty = true;
+        self.pending_style_sync = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    // ───────────────────── S6：元素行为 / 页 / 放映 ─────────────────────
+
+    /// 元素步骤序号
+    fn apply_step_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            self.status = "先选中一个元素".into();
+            cx.notify();
+            return;
+        }
+        let n: u32 = text.trim().parse().unwrap_or(0);
+        if let Some(el) = self.selected_element_mut() {
+            el.step = n.min(50);
+        }
+        self.dirty = true;
+        self.status = format!("步骤 = {}", n.min(50)).into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 元素点击行为
+    fn apply_action_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            self.status = "先选中一个元素".into();
+            cx.notify();
+            return;
+        }
+        match model::parse_action(&text) {
+            Ok(act) => {
+                if let Some(el) = self.selected_element_mut() {
+                    el.action = act;
+                }
+                self.dirty = true;
+                self.status = "点击行为已更新".into();
+                self.push_preview(cx);
+            }
+            Err(e) => self.status = e.into(),
+        }
+        cx.notify();
+    }
+
+    /// 过渡「时长ms 位移px」
+    fn apply_trans_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        if let Some(ms) = parts.first().and_then(|v| v.parse::<u32>().ok()) {
+            self.deck.transition.duration = ms.min(3000);
+        }
+        if let Some(px) = parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
+            self.deck.transition.distance = px.clamp(0.0, 240.0);
+        }
+        self.dirty = true;
+        self.status = format!(
+            "过渡 {}ms / {}px",
+            self.deck.transition.duration, self.deck.transition.distance
+        )
+        .into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 自动播放「每步秒 停顿秒」
+    fn apply_auto_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        if let Some(d) = parts.first().and_then(|v| v.parse::<f32>().ok()) {
+            self.deck.autoplay.default_duration = d.clamp(0.2, 60.0);
+        }
+        if let Some(s) = parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
+            self.deck.autoplay.slide_delay = s.clamp(0.0, 30.0);
+        }
+        self.dirty = true;
+        self.status = format!(
+            "自动播放 {}s / 停顿 {}s",
+            self.deck.autoplay.default_duration, self.deck.autoplay.slide_delay
+        )
+        .into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn set_step_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.deck.slides.get_mut(self.current) {
+            s.step_mode = if mode == "none" { String::new() } else { mode.to_string() };
+        }
+        self.dirty = true;
+        self.status = format!("本页步骤模式 = {mode}").into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_spotlight(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.deck.slides.get_mut(self.current) {
+            s.spotlight = !s.spotlight;
+            self.status = format!("本页 spotlight = {}", s.spotlight).into();
+        }
+        self.dirty = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_focusable(&mut self, cx: &mut Context<Self>) {
+        if let Some(el) = self.selected_element_mut() {
+            el.focusable = !el.focusable;
+            self.status = format!("focusable = {}", el.focusable).into();
+        }
+        self.dirty = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn set_transition_type(&mut self, kind: &str, cx: &mut Context<Self>) {
+        self.deck.transition.kind = kind.to_string();
+        self.dirty = true;
+        self.status = format!("过渡类型 = {kind}").into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_transition_aware(&mut self, cx: &mut Context<Self>) {
+        self.deck.transition.direction_aware = !self.deck.transition.direction_aware;
+        self.dirty = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_autoplay(&mut self, which: &str, cx: &mut Context<Self>) {
+        match which {
+            "enabled" => self.deck.autoplay.enabled = !self.deck.autoplay.enabled,
+            "autoStart" => self.deck.autoplay.auto_start = !self.deck.autoplay.auto_start,
+            _ => {}
+        }
+        self.dirty = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_chrome(&mut self, field: &str, cx: &mut Context<Self>) {
+        let c = &mut self.deck.chrome;
+        match field {
+            "progress" => c.progress = !c.progress,
+            "dots" => c.dots = !c.dots,
+            "counter" => c.counter = !c.counter,
+            "nav" => c.nav = !c.nav,
+            "outline" => c.outline = !c.outline,
+            "hint" => c.hint = !c.hint,
+            _ => {}
+        }
+        self.dirty = true;
+        self.push_preview(cx);
+        // 正在预览时直接重建预览 HTML，因为 chrome 是写进导出 HTML 的
+        if self.preview_mode {
+            self.preview_mode = false;
+            self.enter_preview(cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    /// 切换外观方案：立即写回 `theme.mode`（标脏），编辑 / 预览 / 导出三处都跟着它
+    fn set_scheme(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.deck.set_default_scheme(id) {
+            self.status = format!("方案「{id}」不可用").into();
+            cx.notify();
+            return;
+        }
+        self.preview_scheme = id.to_string();
+        self.dirty = true;
+        // 方案切换 = 换 data-theme（CSS 全部现成，不重排）
+        self.push_theme_to_page(cx);
+        let label = self
+            .deck
+            .scheme_list()
+            .into_iter()
+            .find(|(i, _, _)| i == id)
+            .map(|(_, l, _)| l)
+            .unwrap_or_else(|| id.to_string());
+        self.status = format!("方案：{label}").into();
+        cx.notify();
+    }
+
+    /// 复制当前查看的方案为新方案（id = scheme-2 / scheme-3 …）
+    fn copy_scheme(&mut self, cx: &mut Context<Self>) {
+        let src = self.preview_scheme.clone();
+        let Some(base) = self.deck.scheme(&src) else { return };
+        let mut n = 2;
+        let id = loop {
+            let cand = format!("scheme-{n}");
+            if !self.deck.scheme_exists(&cand) && !self.deck.theme.schemes.contains_key(&cand) {
+                break cand;
+            }
+            n += 1;
+        };
+        let mut cloned = base;
+        cloned.label = format!("方案 {n}");
+        self.deck.theme.schemes.insert(id.clone(), cloned);
+        self.deck.set_default_scheme(&id);
+        self.dirty = true;
+        self.preview_scheme = id.clone();
+        self.push_preview(cx);
+        self.status = format!("已复制为 {id}（{n}）").into();
+        cx.notify();
+    }
+
+    /// 删除 deck 自定义的方案（内置 dark/light/jbf-* 不可删）
+    fn delete_scheme(&mut self, cx: &mut Context<Self>) {
+        let id = self.preview_scheme.clone();
+        let builtin = id == "dark"
+            || id == "light"
+            || model::builtin_schemes().contains_key(&id);
+        if builtin || !self.deck.theme.schemes.contains_key(&id) {
+            self.status = format!("{id} 是内置方案，不能删除（可以改它的样式）").into();
+            cx.notify();
+            return;
+        }
+        self.deck.theme.schemes.remove(&id);
+        // 删掉的刚好是默认方案 → 默认也得跟着改，否则 theme.mode 指向不存在的 id
+        if self.deck.theme.mode == id {
+            self.deck.theme.mode = "dark".into();
+        }
+        self.dirty = true;
+        self.preview_scheme = self.deck.default_scheme();
+        self.push_preview(cx);
+        self.status = format!("已删除方案 {id}").into();
+        cx.notify();
+    }
+
+    /// 标题样式预设：直接改当前方案的 `styles["h1-grad"]`
+    /// preset: grad（清覆盖）/ solid（纯色）/ stroke（描边）/ chip（色块）
+    fn set_title_style(&mut self, preset: &str, cx: &mut Context<Self>) {
+        let id = self.preview_scheme.clone();
+        let Some(sch) = self.deck.ensure_scheme_mut(&id) else { return };
+        match preset {
+            "grad" => {
+                // 写成显式渐变（不能只删覆盖：内置方案如「科技蓝白」自带 h1-grad 覆盖）
+                let mut m = std::collections::BTreeMap::new();
+                for (k, v) in [
+                    ("background", "linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet))"),
+                    ("background-clip", "text"),
+                    ("-webkit-background-clip", "text"),
+                    ("color", "transparent"),
+                    ("-webkit-text-fill-color", "transparent"),
+                    ("padding", "0"),
+                    ("border-radius", "0"),
+                    ("-webkit-text-stroke", "0"),
+                ] {
+                    m.insert(k.to_string(), v.to_string());
+                }
+                sch.styles.insert("h1-grad".to_string(), m);
+            }
+            other => {
+                let mut m = std::collections::BTreeMap::new();
+                let mut put = |k: &str, v: &str| {
+                    m.insert(k.to_string(), v.to_string());
+                };
+                match other {
+                    "solid" => {
+                        put("background", "none");
+                        put("background-clip", "border-box");
+                        put("-webkit-background-clip", "border-box");
+                        put("color", "var(--fg)");
+                        put("-webkit-text-fill-color", "currentColor");
+                    }
+                    "stroke" => {
+                        put("background", "none");
+                        put("background-clip", "border-box");
+                        put("-webkit-background-clip", "border-box");
+                        put("color", "transparent");
+                        put("-webkit-text-fill-color", "transparent");
+                        put("-webkit-text-stroke", "1px var(--fg)");
+                    }
+                    _ => {
+                        put("background", "var(--accent)");
+                        put("background-clip", "border-box");
+                        put("-webkit-background-clip", "border-box");
+                        put("color", "var(--bg)");
+                        put("-webkit-text-fill-color", "currentColor");
+                        put("padding", "0 .12em");
+                        put("border-radius", "8px");
+                    }
+                }
+                sch.styles.insert("h1-grad".to_string(), m);
+            }
+        }
+        self.dirty = true;
+        self.push_preview(cx);
+        self.status = format!("标题样式 → {preset}（方案 {id}）").into();
+        cx.notify();
+    }
+
+    fn set_theme_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        if !self.deck.scheme_exists(mode) {
+            self.status = format!("方案「{mode}」不可用").into();
+            cx.notify();
+            return;
+        }
+        self.deck.theme.mode = mode.to_string();
+        // 默认方案变了：正在查看的方案同步过去，否则编辑/预览/导出会不一致
+        self.preview_scheme = mode.to_string();
+        self.dirty = true;
+        self.status = format!("主题 mode = {mode}").into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_theme_remember(&mut self, cx: &mut Context<Self>) {
+        self.deck.theme.remember = !self.deck.theme.remember;
+        self.dirty = true;
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 底部面板：改选中文本框的文字
+    fn apply_el_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Text { text: t, .. } = &mut el.props {
+                if *t != text {
+                    *t = text;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.dirty = true;
+        self.status = format!("{id} 文字已更新").into();
+        self.schedule_preview(cx);
+        cx.notify();
+    }
+
+    /// 底部面板：改选中元素的几何（`idx`：0=X 1=Y 2=W 3=H）
+    fn apply_el_frame(&mut self, idx: usize, raw: String, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        let t = raw.trim().to_string();
+        if t.is_empty() {
+            return; // 正在删除输入，不动模型
+        }
+        let Ok(v) = t.parse::<f32>() else {
+            self.status = format!("「{t}」不是数字，{id} 未改动").into();
+            cx.notify();
+            return;
+        };
+        if !v.is_finite() {
+            return;
+        }
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            let f = &mut el.frame;
+            let slot = match idx {
+                0 => &mut f.x,
+                1 => &mut f.y,
+                2 => &mut f.w,
+                3 => &mut f.h,
+                _ => return,
+            };
+            if *slot != v {
+                *slot = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let (x, y, w, h) = match self.selected_element() {
+            Some(e) => (e.frame.x, e.frame.y, e.frame.w, e.frame.h),
+            None => return,
+        };
+        self.dirty = true;
+        self.status = format!("{id} → {},{}  {}×{}", fmt_num(x), fmt_num(y), fmt_num(w), fmt_num(h)).into();
+        // 不重跑持久化脚本（同拖拽回写帧的理由）
+        self.push_preview_inner(false, cx);
+        cx.notify();
+    }
+
+    // ───────────────────── 撤销 / 重做 ─────────────────────
+
+    /// 历史栈上限（步）
+    const MAX_UNDO: usize = 20;
+
+    /// 把「上一次提交后发生的变化」记成一步（deck 与 `history_base` 相等时什么也不做）
+    fn commit_history(&mut self) {
+        if self.deck == self.history_base {
+            return;
+        }
+        self.undo_stack.push(self.history_base.clone());
+        if self.undo_stack.len() > Self::MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.history_base = self.deck.clone();
+    }
+
+    /// 防抖版：停手 300ms 后把这段变化记成一步（连续敲字只算一步）。
+    /// 多个定时器同时挂着也没关系：`commit_history` 自己会按 `history_base` 去重。
+    fn commit_history_soon(&mut self, cx: &mut Context<Self>) {
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(300));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, _| this.commit_history()).ok();
+        })
+        .detach();
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        // 把还没入栈的修改先收进来，否则会丢一步
+        self.commit_history();
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status = "没有可撤销的步骤".into();
+            cx.notify();
+            return;
+        };
+        self.redo_stack.push(self.history_base.clone());
+        self.history_base = prev.clone();
+        self.deck = prev;
+        self.after_history_jump("已撤销", cx);
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.status = "没有可重做的步骤".into();
+            cx.notify();
+            return;
+        };
+        self.undo_stack.push(self.history_base.clone());
+        self.history_base = next.clone();
+        self.deck = next;
+        self.after_history_jump("已重做", cx);
+    }
+
+    /// 撤销/重做跳跃后：校对选中项、重建全部输入框并刷新预览
+    fn after_history_jump(&mut self, what: &str, cx: &mut Context<Self>) {
+        // 选中元素可能已不存在
+        if let Some(id) = self.selected.clone() {
+            let still_there = self
+                .deck
+                .slides
+                .get(self.current)
+                .map(|s| s.elements.iter().any(|e| e.id == id))
+                .unwrap_or(false);
+            if !still_there {
+                self.selected = None;
+            }
+        }
+        if self.current >= self.deck.slides.len() {
+            self.current = self.deck.slides.len().saturating_sub(1);
+        }
+        // 外观方案跟着 deck 走：撤销/重做一次方案切换时，正在查看的方案也得回去
+        // （`set_scheme` / `set_theme_mode` 都是同时改 theme.mode 和 preview_scheme）
+        self.preview_scheme = self.deck.default_scheme();
+        self.dirty = true;
+        self.pending_load_sync = true; // render 里会 sync_all_inputs + push_preview
+        self.pending_style_sync = true;
+        self.status = format!(
+            "{what}（撤销 {} 步 / 重做 {} 步）",
+            self.undo_stack.len(),
+            self.redo_stack.len()
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 把选中元素的 style / classes 回填到输入框（需要 Window，只能在 render / 事件回调里做）
+    fn sync_style_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 底部「选中元素」面板：文字 / X Y W H
+        let (text, frame) = match self.selected_element() {
+            Some(e) => (
+                match &e.props {
+                    model::Props::Text { text, .. } => text.clone(),
+                    _ => String::new(),
+                },
+                Some(e.frame.clone()),
+            ),
+            None => (String::new(), None),
+        };
+        self.el_text_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+        let num = |f: Option<&model::Frame>, k: usize| -> String {
+            match (f, k) {
+                (Some(f), 0) => fmt_num(f.x),
+                (Some(f), 1) => fmt_num(f.y),
+                (Some(f), 2) => fmt_num(f.w),
+                (Some(f), 3) => fmt_num(f.h),
+                _ => String::new(),
+            }
+        };
+        let (nx, ny, nw, nh) = (
+            num(frame.as_ref(), 0),
+            num(frame.as_ref(), 1),
+            num(frame.as_ref(), 2),
+            num(frame.as_ref(), 3),
+        );
+        self.el_x_input.update(cx, |s, cx| s.set_value(nx, window, cx));
+        self.el_y_input.update(cx, |s, cx| s.set_value(ny, window, cx));
+        self.el_w_input.update(cx, |s, cx| s.set_value(nw, window, cx));
+        self.el_h_input.update(cx, |s, cx| s.set_value(nh, window, cx));
+
+        let text = self
+            .selected_element()
+            .map(|e| model::style_to_text(&e.style))
+            .unwrap_or_default();
+        self.style_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+        let names = self
+            .selected_element()
+            .map(|e| model::classes_to_text(&e.classes))
+            .unwrap_or_default();
+        self.classes_input
+            .update(cx, |s, cx| s.set_value(names, window, cx));
+
+        let (step, action) = match self.selected_element() {
+            Some(e) => (e.step.to_string(), model::action_to_text(&e.action)),
+            None => (String::new(), String::new()),
+        };
+        self.step_input.update(cx, |s, cx| s.set_value(step, window, cx));
+        self.action_input
+            .update(cx, |s, cx| s.set_value(action, window, cx));
+    }
+
+    /// 删除选中元素
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        if let Some(slide) = self.deck.slides.get_mut(self.current) {
+            slide.elements.retain(|e| e.id != id);
+        }
+        self.selected = None;
+        self.pending_style_sync = true;
+        self.dirty = true;
+        self.status = format!("已删除元素 {id}").into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 层级上下移（delta: +1 上移一层 / -1 下移一层）
+    fn move_selected(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        if let Some(slide) = self.deck.slides.get_mut(self.current) {
+            if let Some(i) = slide.elements.iter().position(|e| e.id == id) {
+                let j = i as i32 + delta;
+                if j >= 0 && (j as usize) < slide.elements.len() {
+                    slide.elements.swap(i, j as usize);
+                    self.dirty = true;
+                    self.status = format!("{id} 层级 → {}", j + 1).into();
+                    self.push_preview(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 重新渲染预览：把当前页 HTML 交给页内编辑层（不再整页 load_html）
+    fn push_preview(&mut self, cx: &mut Context<Self>) {
+        self.push_preview_inner(true, cx);
+    }
+
+    /// `run_js=false`：只重建 DOM，不重跑工程脚本（避免拖拽回写时自激）
+    fn push_preview_inner(&mut self, run_js: bool, cx: &mut Context<Self>) {
+        if self.preview_mode {
+            return; // 预览模式下 WebView 装的是导出 HTML，没有 window.__ide
+        }
+        let html = match self.deck.slides.get(self.current) {
+            Some(s) => render::slide_html(&self.deck, s),
+            None => String::new(),
+        };
+        let js = format!(
+            "window.__ide && window.__ide.apply({}, {}, {});",
+            serde_json::to_string(&html).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&self.deck.js).unwrap_or_else(|_| "\"\"".into()),
+            if run_js { "true" } else { "false" },
+        );
+        self.eval(&js, cx);
+        // 主题（方案颜色/字体/样式覆盖）也可能变了 → 跟页面同步一份
+        self.push_theme_to_page(cx);
+    }
+
+    /// 把模型里的主题拨到运行中的页面：替换 `#theme-css` + 设 `<html data-theme>`。
+    ///
+    /// 编辑视图（预览壳）跟预览/导出用同一份 CSS 和同一个方案 id，三处才能一致。
+    fn push_theme_to_page(&mut self, cx: &mut Context<Self>) {
+        let scheme = if self.deck.scheme_exists(&self.preview_scheme) {
+            self.preview_scheme.clone()
+        } else {
+            self.deck.default_scheme()
+        };
+        let sid =
+            serde_json::to_string(&scheme).unwrap_or_else(|_| "\"dark\"".into());
+        let css = serde_json::to_string(&render::theme_css_for_preview(&self.deck))
+            .unwrap_or_else(|_| "\"\"".into());
+        let js = format!(
+            "window.__ide && window.__ide.setThemeCss({css});\n\
+             window.__ide && window.__ide.setScheme({sid});"
+        );
+        self.eval(&js, cx);
+    }
+
+    /// 向页内编辑层发一条命令
+    fn eval(&mut self, js: &str, cx: &mut Context<Self>) {
+        self.webview.update(cx, |view, _| {
+            if let Err(e) = view.raw().evaluate_script(js) {
+                eprintln!("evaluate_script 失败：{e}");
+            }
+        });
+    }
+
+    /// 在页面里新增一个元素（进模型 → 再同步 DOM）
+    fn add_element(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let id = match self.deck.slides.get_mut(self.current) {
+            Some(s) => {
+                if kind == "text" {
+                    s.add_text()
+                } else {
+                    s.add_shape()
+                }
+            }
+            None => return,
+        };
+        self.dirty = true;
+        self.status = format!("已新增 {kind} 元素 {id}").into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 把样式框里的 CSS 应用给预览页，并写进工程（跟着导出走）
+    fn apply_css(&mut self, cx: &mut Context<Self>) {
+        let css = self.css_input.read(cx).value().to_string();
+        self.deck.css = css.clone();
+        self.dirty = true;
+        let js = format!(
+            "window.__ide && window.__ide.setCss({});",
+            serde_json::to_string(&css).unwrap_or_else(|_| "\"\"".into())
+        );
+        self.eval(&js, cx);
+        self.status = format!("已应用 CSS（{} 字符，随工程保存/导出）", css.chars().count()).into();
+        cx.notify();
+    }
+
+    /// 运行脚本框里的 JS
+    fn run_script(&mut self, cx: &mut Context<Self>) {
+        let code = self.js_input.read(cx).value().to_string();
+        if code.trim().is_empty() {
+            // 空 = 清空工程脚本
+            self.deck.js.clear();
+            self.dirty = true;
+            self.push_preview(cx);
+            self.status = "已清空工程脚本（deck.js）".into();
+            cx.notify();
+            return;
+        }
+        // 持久化：脚本进 deck.js，随工程保存/导出；再整页重放一次（apply 会重新运行它）
+        self.deck.js = code;
+        self.dirty = true;
+        self.push_preview(cx);
+        self.status = "脚本已存进工程（deck.js）并运行".into();
+        cx.notify();
+    }
+
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (t, b, n) = match self.deck.slides.get(self.current) {
+            Some(s) => (
+                s.text_for_edit(0).to_string(),
+                s.text_for_edit(1).to_string(),
+                s.notes.clone(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+        self.title_input
+            .update(cx, |s, cx| s.set_value(t, window, cx));
+        self.body_input
+            .update(cx, |s, cx| s.set_value(b, window, cx));
+        self.notes_input
+            .update(cx, |s, cx| s.set_value(n, window, cx));
+    }
+
+    fn select_slide(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.deck.slides.len() {
+            return;
+        }
+        self.current = i;
+        self.selected = None;
+        self.pending_style_sync = true;
+        self.sync_inputs(window, cx);
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn add_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.deck.next_slide_id();
+        let slide = model::make_slide("content", &id, "新的一页", "");
+        let at = (self.current + 1).min(self.deck.slides.len());
+        self.deck.slides.insert(at, slide);
+        self.dirty = true;
+        self.status = format!("已新建第 {} 页", at + 1).into();
+        self.select_slide(at, window, cx);
+    }
+
+    fn delete_slide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deck.slides.len() <= 1 {
+            self.status = "至少保留一页".into();
+            cx.notify();
+            return;
+        }
+        self.deck.slides.remove(self.current);
+        self.current = self.current.min(self.deck.slides.len() - 1);
+        self.dirty = true;
+        self.status = "已删除一页".into();
+        self.sync_inputs(window, cx);
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn set_layout(&mut self, layout: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.deck.slides.get_mut(self.current) {
+            s.relayout(layout);
+        }
+        self.dirty = true;
+        self.status = format!("版式改为 {layout}").into();
+        self.sync_inputs(window, cx);
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 文件选择器：打开一个 `*.hppt.json`
+    fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开 .hppt.json".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |app, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.into_iter().next() {
+                        if model::is_deck_file(&p) {
+                            app.load_path(p, window, cx);
+                        } else {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            app.status = format!("只能打开 .hppt.json 工程文件（选到了 {name}）").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    app.status = "已取消".into();
+                    cx.notify();
+                }
+                Ok(Err(e)) => {
+                    app.status = format!("选择文件失败：{e}").into();
+                    cx.notify();
+                }
+                Err(_) => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 载入指定路径的工程文件（最近路径、状态、窗口标题全部跟着走）
+    fn load_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match store::load_from(&path) {
+            Ok(Some(deck)) => {
+                self.deck = deck;
+                self.deck_path = path;
+                self.current = 0;
+                self.selected = None;
+                self.preview_scheme = self.deck.default_scheme();
+                self.dirty = false;
+                self.status = format!("已打开 {}", self.deck_path.display()).into();
+                self.sync_all_inputs(window, cx);
+                self.push_preview(cx);
+                self.set_window_title(window);
+                cx.notify();
+            }
+            Ok(None) => {
+                self.status = format!("文件不存在：{}", path.display()).into();
+                cx.notify();
+            }
+            Err(e) => {
+                self.status = format!("打开失败：{e}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 换画布比例（16:9 ⇄ 4:3）：内容等比缩到全部装得下并居中（等同 PowerPoint「保证适合」）
+    fn set_canvas_ratio(&mut self, w: f32, h: f32, cx: &mut Context<Self>) {
+        if (self.deck.meta.w - w).abs() < 0.5 && (self.deck.meta.h - h).abs() < 0.5 {
+            self.status = format!("已经是 {} 画布", self.deck.ratio_label()).into();
+            cx.notify();
+            return;
+        }
+        self.deck.set_canvas(w, h);
+        self.dirty = true;
+        let js = format!("window.__ide && window.__ide.setCanvas({w}, {h});");
+        self.eval(&js, cx);
+        self.push_preview(cx);
+        self.status = format!(
+            "画布 {}×{}（{}）· 内容等比缩小到装得下",
+            w as u32,
+            h as u32,
+            self.deck.ratio_label()
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 预览缩放：0 = 适应窗口；1.0 = 100%；1.5 = 150%
+    fn set_preview_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.preview_zoom = zoom;
+        let js = format!("window.__ide && window.__ide.setZoom({zoom:.3});");
+        self.eval(&js, cx);
+        self.status = if zoom <= 0.0 {
+            "预览缩放：适应窗口".into()
+        } else {
+            format!("预览缩放：{:.0}%", zoom * 100.0).into()
+        };
+        cx.notify();
+    }
+
+    /// 预览 WebView 显隐（弹窗/浮层期间要先隐藏：原生子视图会盖住 GPUI 内容）
+    ///
+    /// 真正的显隐由「请求值 ∧ 没有浮层」决定：浮层（下拉菜单 / 弹窗）还开着时，
+    /// 即使有人请求显示也保持隐藏，免得浮层被 WebView 突然盖掉。
+    fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let visible = visible && !self.menu_open && !self.dialog_open;
+        self.webview.update(cx, |view, _| {
+            if visible {
+                view.show();
+            } else {
+                view.hide();
+            }
+        });
+    }
+
+    /// 下拉菜单展开/收起：展开期间隐藏 WebView（否则菜单右侧会被 WebView 盖掉）
+    fn set_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.menu_open = open;
+        self.set_preview_visible(!open, cx);
+    }
+
+    /// 弹窗打开/关闭：打开期间隐藏 WebView
+    fn set_dialog_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.dialog_open = open;
+        self.set_preview_visible(!open, cx);
+    }
+
+    /// 把一份完整 HTML 装进 WebView（临时文件 + file:// 加载；data: URL 太长不可靠）
+    ///
+    /// **文件名带自增编号**：同一个 URL 只差 `#anchor` 时 WebKit 视为「同文档片段导航」，
+    /// 不会重新读文件——那样第二次进预览会继续显示编辑壳。换文件名才能强制整页加载。
+    fn load_html_into_webview(&mut self, html: &str, anchor: &str, cx: &mut Context<Self>) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let name = format!("hppt-ide-webview-{}.html", self.preview_gen);
+        let path = std::env::temp_dir().join(name);
+        if let Err(e) = std::fs::write(&path, html) {
+            self.status = format!("写临时文件失败：{e}").into();
+            cx.notify();
+            return;
+        }
+        let url = format!("file://{}{anchor}", path.display());
+        self.webview.update(cx, |view, _| view.load_url(&url));
+    }
+
+    /// 进入「预览」：装导出 HTML 本体（含 chrome / 翻页 / 目录 / 主题），从当前页开始
+    fn enter_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_mode {
+            return;
+        }
+        // 先把待写的改动落盘意识保留（不自动保存），只切视图
+        // 预览要跟「正在查看的方案」一致：不能直接用 deck.theme.mode（那是默认方案）
+        let mode = self.preview_scheme.clone();
+        // remember 恒为 false：预览里的方案必须就是「正在查看」那个。
+        // 否则 html 里的 bootstrap 会被 localStorage['hppt-theme']（以前在预览/导出件里
+        // 按 T 键留下的旧选择）顶掉，导致预览不跟着切换。
+        // 独立导出的 HTML 仍按 deck.theme.remember 记住用户的切换。
+        let html = render::export_document_with_scheme(&self.deck, &mode, false);
+        let anchor = format!("#{}", self.current + 1);
+        self.load_html_into_webview(&html, &anchor, cx);
+        self.preview_mode = true;
+        self.set_preview_visible(true, cx); // 菜单/弹窗还开着时会被摁住，关掉后再恢复
+        self.status = format!(
+            "预览中（与导出 HTML 一致）· 共 {} 页 · 点左上角「退出预览」/ Esc / ⌘⇧P 返回",
+            self.deck.slides.len()
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 退出「预览」：把编辑预览壳装回去（`ready` IPC 回来后会重新推当前页）
+    fn exit_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_mode {
+            return;
+        }
+        let shell = render::preview_shell_with_scheme(&self.deck, self.current, &self.preview_scheme);
+        self.load_html_into_webview(&shell, "", cx);
+        self.preview_mode = false;
+        self.set_preview_visible(true, cx);
+        self.status = "已退出预览".into();
+        cx.notify();
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_mode {
+            self.exit_preview(cx);
+        } else {
+            self.enter_preview(cx);
+        }
+    }
+
+    /// 预览模式：WebView 里就是导出 HTML，占满窗口；只有顶部一条「退出预览」
+    fn render_preview_mode(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("preview-mode")
+            .size_full()
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("exit-preview")
+                            .primary()
+                            .label("← 退出预览")
+                            .on_click(cx.listener(|this, _, _, cx| this.exit_preview(cx))),
+                    )
+                    .child(
+                        Label::new("预览 = 导出的 HTML 本体（与 ⌘E 导出件完全一致）· ⌘⇧P 返回")
+                            .text_xs(),
+                    ),
+            )
+            .child(self.render_preview_slot(cx))
+    }
+
+    /// 预览区插槽：弹窗/菜单打开期间 WebView 必须隐藏（它是原生子视图，会盖住浮层），
+    /// 但那样只剩一片空白 → 铺一层占位（当前页标题 + 提示），看起来是暂时隐藏而不是白屏。
+    fn render_preview_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hidden = self.dialog_open || self.menu_open;
+        let title = self
+            .deck
+            .slides
+            .get(self.current)
+            .map(|s| s.short_title_max(24))
+            .unwrap_or_default();
+        div()
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(self.webview.clone())
+            .when(hidden, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .p_3()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            Label::new(format!("第 {} 页 · {title}", self.current + 1))
+                                .text_sm()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            Label::new("预览暂时隐藏，关闭对话框/菜单后自动恢复")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+            })
+    }
+
+    /// 窗口标题显示当前文件名
+    fn set_window_title(&self, window: &mut Window) {
+        let name = self
+            .deck_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("未命名");
+        window.set_window_title(&format!("my-hppt-ide — {name}"));
+    }
+
+    /// 把整份 deck 的内容同步到所有输入框（换文件后调用）
+    fn sync_all_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_inputs(window, cx);
+        self.sync_style_input(window, cx);
+        let trans = format!(
+            "{} {}",
+            self.deck.transition.duration, self.deck.transition.distance
+        );
+        let auto = format!(
+            "{} {}",
+            self.deck.autoplay.default_duration, self.deck.autoplay.slide_delay
+        );
+        let css = self.deck.css.clone();
+        let js = self.deck.js.clone();
+        self.trans_input.update(cx, |s, cx| s.set_value(trans, window, cx));
+        self.auto_input.update(cx, |s, cx| s.set_value(auto, window, cx));
+        self.css_input.update(cx, |s, cx| s.set_value(css, window, cx));
+        self.js_input.update(cx, |s, cx| s.set_value(js, window, cx));
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let errs = model::validate(&self.deck);
+        if !errs.is_empty() {
+            self.status = format!("保存失败：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+        match store::save_deck_to(&self.deck, &self.deck_path) {
+            Ok(p) => {
+                self.dirty = false;
+                self.status = format!("已保存 → {}", p.display()).into();
+            }
+            Err(e) => self.status = format!("保存失败：{e}").into(),
+        }
+        cx.notify();
+    }
+
+    /// 弹「选目录 + 改文件名」对话框：导出 HTML 或另存为工程文件
+    fn path_dialog(&mut self, mode: PathDialogMode, window: &mut Window, cx: &mut Context<Self>) {
+        // 校验不过就别弹对话框
+        let errs = model::validate(&self.deck);
+        if !errs.is_empty() {
+            self.status = format!("导出失败：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+
+        let dir = self
+            .deck_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into());
+        let name = match mode {
+            PathDialogMode::Export => store::export_path_for(&self.deck_path),
+            PathDialogMode::SaveAs => self.deck_path.clone(),
+        }
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "deck".into());
+        self.export_dir_input
+            .update(cx, |i, cx| i.set_value(dir, window, cx));
+        self.export_name_input
+            .update(cx, |i, cx| i.set_value(name, window, cx));
+
+        // gpui-pre 下原生 WebView 会盖住同矩形的 GPUI 内容（A1 结论）→ 弹窗期间先隐藏它
+        self.set_dialog_open(true, cx);
+
+        let app = cx.entity();
+        let dir_input = self.export_dir_input.clone();
+        let name_input = self.export_name_input.clone();
+        let browse_app = cx.entity();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let d = dir_input.clone();
+            let n = name_input.clone();
+            let ba = browse_app.clone();
+            let app_ok = app.clone();
+            let app_cancel = app.clone();
+            let app_close = app.clone();
+            dialog
+                .on_close(move |_, _window, cx| {
+                    // 点弹窗右上角 ✗ / Esc / 点遮罩 关闭时也要恢复 WebView
+                    let a = app_close.clone();
+                    a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                })
+                .title(match mode {
+                    PathDialogMode::Export => "导出 HTML",
+                    PathDialogMode::SaveAs => "另存为工程文件",
+                })
+                .w(px(580.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Label::new(match mode {
+                                PathDialogMode::Export => "导出目录",
+                                PathDialogMode::SaveAs => "保存目录",
+                            })
+                            .text_xs(),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(div().flex_1().child(Input::new(&d)))
+                                .child(
+                                    Button::new("export-browse")
+                                        .outline()
+                                        .label("浏览…")
+                                        .on_click(move |_, _window, cx: &mut gpui_kit::App| {
+                                            ba.update(cx, |app, cx| app.browse_export_dir(cx));
+                                        }),
+                                ),
+                        )
+                        .child(Label::new("文件名").text_xs())
+                        .child(Input::new(&n))
+                        .child(
+                            Label::new(match mode {
+                                PathDialogMode::Export => {
+                                    "默认是当前工程所在目录 + <工程名>.html；改名即另存为。"
+                                }
+                                PathDialogMode::SaveAs => {
+                                    "默认是当前工程；改名即另存为新工程，并切换过去。"
+                                }
+                            })
+                            .text_xs(),
+                        ),
+                )
+                .footer({
+                    let d2 = d.clone();
+                    let n2 = n.clone();
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("path-cancel")
+                                .label("取消")
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    window.close_dialog(cx);
+                                    app_cancel.update(cx, |app, cx| {
+                                        app.set_dialog_open(false, cx);
+                                        app.status = "已取消".into();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("path-ok")
+                                .primary()
+                                .label(match mode {
+                                    PathDialogMode::Export => "导出",
+                                    PathDialogMode::SaveAs => "保存",
+                                })
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    let dir = d2.read(cx).value().to_string();
+                                    let name = n2.read(cx).value().to_string();
+                                    window.close_dialog(cx);
+                                    app_ok.update(cx, |app, cx| {
+                                        match mode {
+                                            PathDialogMode::Export => app.do_export(dir, name, cx),
+                                            PathDialogMode::SaveAs => app.do_save_as(dir, name, cx),
+                                        }
+                                        app.set_dialog_open(false, cx);
+                                    });
+                                }),
+                        )
+                })
+        });
+    }
+
+    /// 导入 Markdown 大纲：`# / ## / ###` 各起一页，后面的文字当正文
+    fn import_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入 Markdown 大纲".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |app, window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    if let Some(p) = paths.into_iter().next() {
+                        if model::is_markdown_file(&p) {
+                            app.import_markdown_from(p, window, cx);
+                        } else {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            app.status =
+                                format!("只能导入 .md / .markdown / .txt（选到了 {name}）").into();
+                            cx.notify();
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn import_markdown_from(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("读取 {} 失败：{e}", path.display()).into();
+                cx.notify();
+                return;
+            }
+        };
+        let slides = model::slides_from_markdown(&text);
+        if slides.is_empty() {
+            self.status = "没找到标题（需要 # / ## / ### 开头的行）".into();
+            cx.notify();
+            return;
+        }
+        let n = slides.len();
+        self.deck = Deck {
+            meta: model::Meta {
+                title: path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "导入的演示".into()),
+                ..Default::default()
+            },
+            slides,
+            ..Default::default()
+        };
+        self.deck_path = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!(
+                "{}.hppt.json",
+                path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into())
+            ));
+        self.current = 0;
+        self.selected = None;
+        self.preview_scheme = self.deck.default_scheme();
+        self.dirty = true;
+        self.status = format!("已从 {} 导入 {n} 页", path.display()).into();
+        self.sync_all_inputs(window, cx);
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_dialog_open(true, cx);
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let app = app.clone();
+            let app_close = app.clone();
+            dialog
+                .on_close(move |_, _window, cx| {
+                    let a = app_close.clone();
+                    a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                })
+                .title("快捷键")
+                .w(px(400.))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("⌘N  新建文稿").text_sm())
+                        .child(Label::new("⌘O  打开工程文件").text_sm())
+                        .child(Label::new("⌘S  保存").text_sm())
+                        .child(Label::new("⇧⌘S  另存为").text_sm())
+                        .child(Label::new("⌘E  导出 HTML").text_sm())
+                        .child(Label::new("⌘Z  撤销").text_sm())
+                        .child(Label::new("⇧⌘Z  重做").text_sm())
+                        .child(Label::new("F5  从当前页放映（导出文件）").text_sm()),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("shortcuts-ok")
+                            .primary()
+                            .label("好")
+                            .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                window.close_dialog(cx);
+                                app.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                            }),
+                    ),
+                )
+        });
+    }
+
+    fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_dialog_open(true, cx);
+        let app = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let app = app.clone();
+            let app_close = app.clone();
+            dialog
+                .on_close(move |_, _window, cx| {
+                    let a = app_close.clone();
+                    a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                })
+                .title("关于 my-hppt-ide")
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("my-hppt-ide").text_sm())
+                        .child(
+                            Label::new(format!(
+                                "软件版本 v{APP_VERSION} · Schema 版本 v{}",
+                                schema_version()
+                            ))
+                            .text_xs(),
+                        )
+                        .child(Label::new("HTML 幻灯片编辑器 · 设计模式 + 单文件 HTML 导出").text_xs())
+                        .child(Label::new("工程文件：*.hppt.json（JSON 即真相，可 diff / 进 git）").text_xs()),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("about-ok")
+                            .primary()
+                            .label("好")
+                            .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                window.close_dialog(cx);
+                                app.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                            }),
+                    ),
+                )
+        });
+    }
+
+    /// 原生目录选择器（导出对话框的「浏览…」）
+    fn browse_export_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择导出目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(p) = paths.into_iter().next() {
+                    let dir = p.to_string_lossy().to_string();
+                    this.update(cx, |app, cx| {
+                        app.pending_export_dir = Some(dir);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 另存为工程文件：写盘并切换当前路径（名字不是 .json 结尾会自动补 `.hppt.json`）
+    fn do_save_as(&mut self, dir: String, name: String, cx: &mut Context<Self>) {
+        let mut name = name.trim().to_string();
+        if name.is_empty() {
+            self.status = "另存为失败：文件名为空".into();
+            cx.notify();
+            return;
+        }
+        if !name.to_ascii_lowercase().ends_with(".json") {
+            name.push_str(".hppt.json");
+        }
+        let dir = dir.trim();
+        let path = if dir.is_empty() {
+            PathBuf::from(&name)
+        } else {
+            PathBuf::from(dir).join(&name)
+        };
+        let errs = model::validate(&self.deck);
+        if !errs.is_empty() {
+            self.status = format!("另存为失败：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+        match store::save_deck_to(&self.deck, &path) {
+            Ok(p) => {
+                self.deck_path = p.clone();
+                self.dirty = false;
+                self.status = format!("已另存为 → {}", p.display()).into();
+            }
+            Err(e) => self.status = format!("另存为失败：{e}").into(),
+        }
+        cx.notify();
+    }
+
+    /// 新建文稿：全新 3 页 + 回到默认路径
+    fn new_deck_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deck = model::new_deck();
+        self.deck_path = store::default_deck_path();
+        self.current = 0;
+        self.selected = None;
+        self.preview_scheme = self.deck.default_scheme();
+        self.dirty = false;
+        self.status = format!("新建演示（3 页）· {}", self.deck_path.display()).into();
+        self.sync_all_inputs(window, cx);
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 真正写盘：`<dir>/<name>`；名字缺 `.html` 会自动补上
+    fn do_export(&mut self, dir: String, name: String, cx: &mut Context<Self>) {
+        let dir = dir.trim();
+        let mut name = name.trim().to_string();
+        if name.is_empty() {
+            self.status = "导出失败：文件名为空".into();
+            cx.notify();
+            return;
+        }
+        if !name.to_ascii_lowercase().ends_with(".html") {
+            name.push_str(".html");
+        }
+        let path = if dir.is_empty() {
+            PathBuf::from(&name)
+        } else {
+            PathBuf::from(dir).join(&name)
+        };
+
+        // 导出 = 正在看的那份：用 preview_scheme，而不是默认方案 theme.mode
+        let mode = self.preview_scheme.clone();
+        let remember = self.deck.theme.remember && mode == self.deck.default_scheme();
+        let html = render::export_document_with_scheme(&self.deck, &mode, remember);
+        match store::save_export_to(&html, &path) {
+            Ok(p) => {
+                self.last_export = Some(p.clone());
+                let label = self
+                    .deck
+                    .scheme_list()
+                    .into_iter()
+                    .find(|(i, _, _)| *i == mode)
+                    .map(|(_, l, _)| l)
+                    .unwrap_or_else(|| mode.clone());
+                self.status =
+                    format!("已导出 → {}（{} KB，方案：{label}）", p.display(), html.len() / 1024)
+                        .into();
+            }
+            Err(e) => self.status = format!("导出失败：{e}").into(),
+        }
+        cx.notify();
+    }
+
+    // ───────────────────── 界面 ─────────────────────
+
+    /// 顶部菜单栏：文件 / 视图 / 帮助
+    fn render_menubar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let file = self
+            .deck_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".into());
+        let zoom = self.preview_zoom;
+        let ratio = self.deck.ratio_label();
+        let in_preview = self.preview_mode;
+        let cur_scheme = self.preview_scheme.clone();
+        let scheme_list = self.deck.scheme_list();
+        let at_first = self.current == 0;
+        let at_last = self.current + 1 >= self.deck.slides.len();
+        let only_one = self.deck.slides.len() <= 1;
+
+        // 方案列表项（视图菜单里：勾选 = 当前方案，也就是 theme.mode）
+        let scheme_entries: Vec<(String, bool, String)> = scheme_list
+            .iter()
+            .map(|(id, label, _)| (id.clone(), id == &cur_scheme, label.clone()))
+            .collect();
+        let app_for_menu = cx.entity();
+        // 菜单展开/收起时通知 App：展开期间要藏起原生 WebView，否则它会盖住菜单浮层
+        let open_app_file = cx.entity();
+        let open_app_view = cx.entity();
+        let open_app_help = cx.entity();
+        let open_app_config = cx.entity();
+        let app_for_chrome = cx.entity();
+        let chrome_now = self.deck.chrome.clone();
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().sidebar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("menu-file")
+                    .ghost()
+                    .label("文件")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                        menu.menu("新建文稿", Box::new(NewDeck))
+                            .menu("打开…", Box::new(OpenDeck))
+                            .separator()
+                            .menu("保存", Box::new(SaveDeck))
+                            .menu("另存为…", Box::new(SaveDeckAs))
+                            .separator()
+                            .menu_with_disabled("新建页", Box::new(NewSlide), false)
+                            .menu_with_disabled("删除页", Box::new(DeleteSlide), only_one)
+                            .separator()
+                            .menu_with_disabled("上一页", Box::new(PrevSlide), at_first)
+                            .menu_with_disabled("下一页", Box::new(NextSlide), at_last)
+                            .separator()
+                            .menu("导入 Markdown 大纲…", Box::new(ImportMarkdown))
+                            .separator()
+                            .menu("导出 HTML…", Box::new(ExportHtml))
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        open_app_file.update(cx, |app, cx| app.set_menu_open(*open, cx));
+                    }),
+            )
+            .child(
+                Button::new("menu-view")
+                    .ghost()
+                    .label("视图")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                        let entries = scheme_entries.clone();
+                        let app0 = app_for_menu.clone();
+                        let mut menu = menu
+                            .menu_with_check("预览放映（导出效果）", in_preview, Box::new(TogglePreview))
+                            .separator()
+                            .menu_with_check("画布 16:9（1280×720）", ratio == "16:9", Box::new(Ratio169))
+                            .menu_with_check("画布 4:3（1024×768）", ratio == "4:3", Box::new(Ratio43))
+                            .separator()
+                            .menu_with_check("适应窗口", zoom == 0.0, Box::new(ZoomFit))
+                            .menu_with_check("100%", (zoom - 1.0).abs() < 0.01, Box::new(Zoom100))
+                            .menu_with_check("150%", (zoom - 1.5).abs() < 0.01, Box::new(Zoom150))
+                            .separator()
+                            .item(PopupMenuItem::label("外观方案"));
+                        for (id, checked, text) in entries {
+                            let app = app0.clone();
+                            let sid = id.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(text).checked(checked).on_click(move |_, _, cx| {
+                                    app.update(cx, |app, cx| app.set_scheme(&sid, cx));
+                                }),
+                            );
+                        }
+                        // 放映界面（预览/导出里那几个 chrome 开关）
+                        let ch = chrome_now.clone();
+                        menu = menu.separator().item(PopupMenuItem::label("放映界面"));
+                        for (key, text, on) in [
+                            ("progress", "顶部进度条", ch.progress),
+                            ("dots", "底部翻页圆点", ch.dots),
+                            ("counter", "右下角页码", ch.counter),
+                            ("nav", "翻页按钮", ch.nav),
+                            ("outline", "目录按钮", ch.outline),
+                            ("hint", "快捷键提示条", ch.hint),
+                        ] {
+                            let app = app_for_chrome.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(text).checked(on).on_click(move |_, _, cx| {
+                                    app.update(cx, |app, cx| app.toggle_chrome(key, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        open_app_view.update(cx, |app, cx| app.set_menu_open(*open, cx));
+                    }),
+            )
+            .child(
+                Button::new("menu-config")
+                    .ghost()
+                    .label("配置")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| {
+                        menu.item(
+                            PopupMenuItem::new("大模型配置…").on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ModelConfig), cx);
+                            }),
+                        )
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        open_app_config.update(cx, |app, cx| app.set_menu_open(*open, cx));
+                    }),
+            )
+            .child(
+                Button::new("menu-help")
+                    .ghost()
+                    .label("帮助")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| {
+                        menu.menu("快捷键", Box::new(Shortcuts))
+                            .menu("关于 my-hppt-ide", Box::new(About))
+                    })
+                    .on_open_change(move |open, _, cx| {
+                        open_app_help.update(cx, |app, cx| app.set_menu_open(*open, cx));
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(format!(
+                    "{file}{}",
+                    if self.dirty { " · 未保存" } else { "" }
+                ))
+                .text_xs(),
+            )
+    }
+
+    fn render_slides(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .gap_2()
+            .p_2()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(Label::new(format!("幻灯片 · {}", self.deck.slides.len())).text_sm())
+            .child(
+                v_flex()
+                    .id("slide-list")
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .overflow_y_scrollbar()
+                    .children(self.deck.slides.iter().enumerate().map(|(i, s)| {
+                        let active = i == self.current;
+                        // 左对齐 + 单行最多 10 个字（超出省略）；完整标题留给无障碍与事件
+                        let num = format!("{}.", i + 1);
+                        let title = s.short_title_max(10);
+                        Button::new(SharedString::from(format!("slide-{i}")))
+                            .ghost()
+                            .w_full()
+                            .when(active, |b| b.outline())
+                            .accessibility_label(format!("{num} {title}"))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Label::new(num).text_xs().flex_shrink_0())
+                                    .child(
+                                        Label::new(title)
+                                            .text_sm()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate(),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_slide(i, window, cx)
+                            }))
+                    })),
+            )
+    }
+
+    /// 顶部「配置 → 大模型配置…」弹窗：接口地址 / API Key / 模型 / 系统提示词
+    fn ai_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.ai_config.clone();
+        self.cfg_base_input
+            .update(cx, |i, cx| i.set_value(cfg.base_url.clone(), window, cx));
+        self.cfg_key_input
+            .update(cx, |i, cx| i.set_value(cfg.api_key.clone(), window, cx));
+        self.cfg_model_input
+            .update(cx, |i, cx| i.set_value(cfg.model.clone(), window, cx));
+        self.cfg_sys_input
+            .update(cx, |i, cx| i.set_value(cfg.system_prompt.clone(), window, cx));
+
+        self.set_dialog_open(true, cx);
+        let app_save = cx.entity();
+        let app_cancel = cx.entity();
+        let base = self.cfg_base_input.clone();
+        let key = self.cfg_key_input.clone();
+        let model = self.cfg_model_input.clone();
+        let sys = self.cfg_sys_input.clone();
+
+        window.open_dialog(cx, move |dialog, _, cxx| {
+            let (b, k, m, s) = (base.clone(), key.clone(), model.clone(), sys.clone());
+            let (b2, k2, m2, s2) = (base.clone(), key.clone(), model.clone(), sys.clone());
+            let app_save = app_save.clone();
+            let app_cancel = app_cancel.clone();
+            let app_close = app_save.clone();
+            dialog
+                .on_close(move |_, _window, cx| {
+                    // 点弹窗右上角 ✗ / Esc / 点遮罩 关闭时也要恢复 WebView
+                    let a = app_close.clone();
+                    a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                })
+                .title("大模型配置")
+                .w(px(560.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Label::new("接口地址（OpenAI 兼容，自动拼 /chat/completions）").text_xs())
+                        .child(Input::new(&b))
+                        .child(Label::new("API Key").text_xs())
+                        .child(Input::new(&k))
+                        .child(Label::new("模型").text_xs())
+                        .child(Input::new(&m))
+                        .child(Label::new("系统提示词").text_xs())
+                        .child(Input::new(&s))
+                        .child(
+                            Label::new(format!("存到 {}", store::config_path().display()))
+                                .text_xs()
+                                .text_color(cxx.theme().muted_foreground),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cfg-cancel")
+                                .label("取消")
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    window.close_dialog(cx);
+                                    let a = app_cancel.clone();
+                                    a.update(cx, |app, cx| {
+                                        app.set_dialog_open(false, cx);
+                                        app.status = "已取消".into();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("cfg-save")
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    let cfg = store::AiConfig {
+                                        base_url: b2.read(cx).value().trim().to_string(),
+                                        api_key: k2.read(cx).value().trim().to_string(),
+                                        model: m2.read(cx).value().trim().to_string(),
+                                        system_prompt: s2.read(cx).value().to_string(),
+                                    };
+                                    window.close_dialog(cx);
+                                    let a = app_save.clone();
+                                    a.update(cx, |app, cx| {
+                                        app.ai_config = cfg.clone();
+                                        match store::save_config(&cfg) {
+                                            Ok(p) => {
+                                                app.status = format!("大模型配置已保存 → {}", p.display()).into()
+                                            }
+                                            Err(e) => app.status = format!("配置保存失败：{e}").into(),
+                                        }
+                                        app.set_dialog_open(false, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复
+    ///
+    /// 目前没有接入模型 —— `chat_reply()` 里是占位回复，替换那个函数即可接真实 API。
+    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.chat_msgs.push(ChatMsg {
+            role: ChatRole::User,
+            text,
+        });
+        self.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+
+        let cfg = self.ai_config.clone();
+        if cfg.api_key.trim().is_empty() || cfg.model.trim().is_empty() {
+            self.chat_msgs.push(ChatMsg {
+                role: ChatRole::Assistant,
+                text: "（未配置大模型）点顶部「配置 → 大模型配置…」填好接口地址 / API Key / 模型名后再发。"
+                    .into(),
+            });
+            cx.notify();
+            return;
+        }
+
+        // 带上下文：把已有的对话一起发过去
+        let history: Vec<(String, String)> = self
+            .chat_msgs
+            .iter()
+            .filter_map(|m| {
+                let role = match m.role {
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                    ChatRole::Notice => return None, // 面板提示不发模型
+                };
+                Some((role.to_string(), m.text.clone()))
+            })
+            .collect();
+
+        // 上下文：工程 Schema + 当前已加载 Deck 的全部 Slide（每次发送时按内存里最新的 deck 重新生成）
+        let context = if self.chat_include_context {
+            Some(build_chat_context(
+                &self.deck,
+                self.current,
+                &self.chat_ctx_elements,
+            ))
+        } else {
+            None
+        };
+
+        self.status = "AI 正在思考…".into();
+        let task = cx.background_spawn(async move { call_model(&cfg, context.as_deref(), &history) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            this.update(cx, |app: &mut Self, cx| {
+                let text = match res {
+                    Ok(t) => t,
+                    Err(e) => format!("（调用模型失败）{e}"),
+                };
+                // 回复里带 ```json {"ops":[…]} ``` 就直接改内存里的 deck（所见即所得）
+                let cur = app.current;
+                let (shown, notice, changed) = apply_reply_ops(&mut app.deck, cur, &text);
+                app.chat_msgs.push(ChatMsg {
+                    role: ChatRole::Assistant,
+                    text: shown,
+                });
+                if let Some(n) = notice {
+                    app.chat_msgs.push(ChatMsg {
+                        role: ChatRole::Notice,
+                        text: n,
+                    });
+                }
+                if changed {
+                    app.dirty = true;
+                    app.pending_style_sync = true; // 选中元素可能被改了，render 里回填输入框
+                    app.push_preview(cx);
+                    app.status = "AI 已改稿（内存已更新，未保存）".into();
+                } else {
+                    app.status = "AI 已回复".into();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 右侧：AI Chat 面板（消息列表 + 输入框）
+    fn render_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let msgs = self.chat_msgs.clone();
+        let n_slides = self.deck.slides.len();
+        let n_elements: usize = self.deck.slides.iter().map(|s| s.elements.len()).sum();
+        let list = if msgs.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new("还没有消息。\n在下面输入，Enter 发送。")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("chat-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap_2()
+                .overflow_y_scrollbar()
+                .children(msgs.iter().map(|m| match m.role {
+                    ChatRole::Notice => v_flex()
+                        .w_full()
+                        .items_center()
+                        .child(
+                            Label::new(m.text.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element(),
+                    role => {
+                        let (who, bg, fg) = match role {
+                            ChatRole::User => ("你", cx.theme().accent, cx.theme().accent_foreground),
+                            _ => (
+                                "AI",
+                                cx.theme().secondary,
+                                cx.theme().secondary_foreground,
+                            ),
+                        };
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_start()
+                            .child(Label::new(who).text_xs().text_color(cx.theme().muted_foreground))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(bg)
+                                    .child(Label::new(m.text.clone()).text_sm().text_color(fg)),
+                            )
+                            .into_any_element()
+                    }
+                }))
+                .into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .gap_2()
+            .p_3()
+            .bg(cx.theme().background)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("AI Chat").text_sm())
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("chat-clear")
+                            .ghost()
+                            .small()
+                            .label("清空")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_msgs.clear();
+                                this.chat_ctx_elements.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Label::new(format!(
+                            "上下文：Schema v{} + {} 页 / {} 元素{}",
+                            schema_version(),
+                            n_slides,
+                            n_elements,
+                            if self.chat_include_context { "" } else { "（未注入）" }
+                        ))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("chat-ctx-toggle")
+                            .ghost()
+                            .small()
+                            .label(if self.chat_include_context { "关闭上下文" } else { "开启上下文" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_include_context = !this.chat_include_context;
+                                this.status = SharedString::from(if this.chat_include_context {
+                                    "AI 上下文：开（Schema + 全部 Slide）"
+                                } else {
+                                    "AI 上下文：关"
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(!self.chat_ctx_elements.is_empty(), |el| {
+                let chips = v_flex().w_full().gap_1().child(
+                    Label::new(format!(
+                        "已加入上下文的元素（{}）—— 在预览里选中元素后点粉色框右上角的小圆点加入",
+                        self.chat_ctx_elements.len()
+                    ))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+                );
+                el.child(chips).child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(self.chat_ctx_elements.iter().enumerate().map(
+                            |(i, id)| {
+                                let id_rm = id.clone();
+                                Button::new(format!("ctx-chip-{i}"))
+                                    .ghost()
+                                    .small()
+                                    .label(format!("{id} ×"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.chat_ctx_elements.retain(|x| x != &id_rm);
+                                        this.status =
+                                            format!("已移出 AI 上下文：{id_rm}").into();
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                )
+            })
+            .child(list)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Input::new(&self.chat_input))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .child(
+                                Button::new("chat-send")
+                                    .primary()
+                                    .label("发送")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_chat(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.right_tab;
+        let tab_btn = |id: &'static str, key: u8, label: &'static str, cx: &mut Context<Self>| {
+            Button::new(id)
+                .when(tab == key, |b| b.primary())
+                .when(tab != key, |b| b.outline())
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.right_tab = key;
+                    cx.notify();
+                }))
+        };
+
+        let body = v_flex().gap_2().flex_1().child(match self.right_tab {
+            1 => self.render_tab_element(cx).into_any_element(),
+            2 => self.render_show_controls(cx).into_any_element(),
+            _ => self.render_tab_doc(cx).into_any_element(),
+        });
+
+        v_flex()
+            .size_full()
+            .gap_2()
+            .p_3()
+            .bg(cx.theme().background)
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(tab_btn("tab-doc", 0, "文档", cx))
+                    .child(tab_btn("tab-el", 1, "元素", cx))
+                    .child(tab_btn("tab-show", 2, "放映", cx)),
+            )
+            .child(body)
+    }
+
+    /// 标签 0：文档级（标题 / 正文 / 备注 / 版式 / 加元素）
+    fn render_tab_doc(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout_now = self
+            .deck
+            .slides
+            .get(self.current)
+            .map(|s| s.layout.clone())
+            .unwrap_or_default();
+
+        v_flex()
+            .gap_2()
+            .child(Label::new("标题").text_xs())
+            .child(Input::new(&self.title_input))
+            .child(Label::new("正文").text_xs())
+            .child(Input::new(&self.body_input))
+            .child(Label::new("演讲者备注").text_xs())
+            .child(Input::new(&self.notes_input))
+            .child(Label::new("版式").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(model::LAYOUTS.iter().map(|(key, name)| {
+                        let key = *key;
+                        let active = key == layout_now;
+                        Button::new(SharedString::from(format!("layout-{key}")))
+                            .when(active, |b| b.primary())
+                            .when(!active, |b| b.outline())
+                            .label(*name)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_layout(key, window, cx)
+                            }))
+                    })),
+            )
+            .child(Label::new("加元素").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("add-text")
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label("文本")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_element("text", cx))),
+                    )
+                    .child(
+                        Button::new("add-shape")
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label("矩形")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_element("shape", cx))),
+                    ),
+            )
+    }
+
+    /// 标签 1：选中元素（信息 / 层级 / 行为 / CSS / 命名样式）
+    fn render_tab_element(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .child(self.render_selection(cx))
+            .child(Label::new("元素样式（CSS 属性名）").text_xs())
+            .child(Input::new(&self.style_input))
+            .child(Label::new("命名样式（类）").text_xs())
+            .child(Input::new(&self.classes_input))
+            .child(Label::new("步骤").text_xs())
+            .child(Input::new(&self.step_input))
+            .child(
+                Button::new("el-focusable")
+                    .when(
+                        self.selected_element().map(|e| e.focusable).unwrap_or(false),
+                        |b| b.primary(),
+                    )
+                    .when(
+                        !self.selected_element().map(|e| e.focusable).unwrap_or(false),
+                        |b| b.outline(),
+                    )
+                    .label(if self.selected_element().map(|e| e.focusable).unwrap_or(false) {
+                        "可聚焦：开"
+                    } else {
+                        "可聚焦：关"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_focusable(cx))),
+            )
+            .child(Label::new("点击行为").text_xs())
+            .child(Input::new(&self.action_input))
+    }
+
+    /// S6：页步骤模式 / 过渡 / 自动播放 / chrome / 主题
+    fn render_show_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let slide = self.deck.slides.get(self.current);
+        let step_mode = slide.map(|s| s.step_mode.clone()).unwrap_or_default();
+        let spotlight = slide.map(|s| s.spotlight).unwrap_or(false);
+        let t = &self.deck.transition;
+        let ap = &self.deck.autoplay;
+        let ch = &self.deck.chrome;
+        let th = &self.deck.theme;
+        let cur_scheme = self.preview_scheme.clone();
+        let scheme_list = self.deck.scheme_list();
+        // 当前方案里 h1-grad 的覆盖处于哪个预设（没覆盖 → grad）
+        let title_style_preset = {
+            let s = self
+                .deck
+                .scheme(&cur_scheme)
+                .and_then(|s| s.styles.get("h1-grad").cloned())
+                .unwrap_or_default();
+            let bg = s.get("background").cloned().unwrap_or_default();
+            if s.get("-webkit-text-stroke").map(|v| v != "0").unwrap_or(false) {
+                "stroke".to_string()
+            } else if bg.contains("var(--accent)") {
+                "chip".to_string()
+            } else if bg.contains("linear-gradient") {
+                "grad".to_string()
+            } else {
+                "solid".to_string()
+            }
+        };
+
+        let mode_btn = |key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            let active = step_mode == key || (key == "none" && step_mode.is_empty());
+            Button::new(SharedString::from(format!("stepmode-{key}")))
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.outline())
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_step_mode(key, cx)))
+        };
+
+        v_flex()
+            .gap_1()
+            // 页
+            .child(Label::new("本页步骤模式").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(mode_btn("none", "无", cx))
+                    .child(mode_btn("reveal", "逐个", cx))
+                    .child(mode_btn("focus", "聚焦", cx)),
+            )
+            .child(
+                Button::new("spotlight")
+                    .when(spotlight, |b| b.primary())
+                    .when(!spotlight, |b| b.outline())
+                    .label(if spotlight { "聚光灯：开" } else { "聚光灯：关" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_spotlight(cx))),
+            )
+            // 过渡
+            .child(Label::new("过渡类型").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(
+                        [("fade", "淡入"), ("slide-y", "纵滑"), ("slide-x", "横滑"), ("none", "无")]
+                            .into_iter()
+                            .map(|(key, label)| {
+                                let active = t.kind == key;
+                                Button::new(SharedString::from(format!("trans-{key}")))
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.outline())
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_transition_type(key, cx)
+                                    }))
+                            }),
+                    ),
+            )
+            .child(Input::new(&self.trans_input))
+            .child(
+                Button::new("trans-aware")
+                    .when(t.direction_aware, |b| b.primary())
+                    .when(!t.direction_aware, |b| b.outline())
+                    .label(if t.direction_aware { "方向感：开" } else { "方向感：关" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_transition_aware(cx))),
+            )
+            // 自动播放
+            .child(Label::new("自动播放").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("ap-enabled")
+                            .when(ap.enabled, |b| b.primary())
+                            .when(!ap.enabled, |b| b.outline())
+                            .label(if ap.enabled { "启用：开" } else { "启用：关" })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_autoplay("enabled", cx))),
+                    )
+                    .child(
+                        Button::new("ap-start")
+                            .when(ap.auto_start, |b| b.primary())
+                            .when(!ap.auto_start, |b| b.outline())
+                            .label(if ap.auto_start { "自动开始：开" } else { "自动开始：关" })
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_autoplay("autoStart", cx)),
+                            ),
+                    ),
+            )
+            .child(Input::new(&self.auto_input))
+            // chrome（分两行，避免横向溢出）
+            .child(Label::new("放映界面").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(
+                        [
+                            ("progress", "进度", ch.progress),
+                            ("dots", "圆点", ch.dots),
+                            ("counter", "计数", ch.counter),
+                        ]
+                        .into_iter()
+                        .map(|(key, label, on)| {
+                            Button::new(SharedString::from(format!("chrome-{key}")))
+                                .when(on, |b| b.primary())
+                                .when(!on, |b| b.outline())
+                                .label(label)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.toggle_chrome(key, cx)),
+                                )
+                        }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(
+                        [
+                            ("nav", "翻页", ch.nav),
+                            ("outline", "目录", ch.outline),
+                            ("hint", "提示", ch.hint),
+                        ]
+                        .into_iter()
+                        .map(|(key, label, on)| {
+                            Button::new(SharedString::from(format!("chrome-{key}")))
+                                .when(on, |b| b.primary())
+                                .when(!on, |b| b.outline())
+                                .label(label)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.toggle_chrome(key, cx)),
+                                )
+                        }),
+                    ),
+            )
+            // 外观方案（点一下 = 切换并写回 theme.mode）
+            .child(Label::new("外观方案").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(scheme_list.iter().map(|(id, label, _)| {
+                        let active = id == &cur_scheme;
+                        let sid = id.clone();
+                        Button::new(SharedString::from(format!("scheme-{id}")))
+                            .when(active, |b| b.primary())
+                            .when(!active, |b| b.outline())
+                            .label(label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_scheme(&sid, cx)))
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("scheme-copy")
+                            .outline()
+                            .label("复制")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_scheme(cx))),
+                    )
+                    .child(
+                        Button::new("scheme-del")
+                            .outline()
+                            .label("删除")
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_scheme(cx))),
+                    ),
+            )
+            .child(Label::new(format!("当前方案：{cur_scheme}")).text_xs())
+            // 标题样式预设（写当前方案的 styles["h1-grad"]）
+            .child(Label::new("标题样式（本方案）").text_xs())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .children(
+                        [("grad", "渐变"), ("solid", "纯色"), ("stroke", "描边"), ("chip", "色块")]
+                            .into_iter()
+                            .map(|(key, label)| {
+                                let on = title_style_preset == key;
+                                Button::new(SharedString::from(format!("title-{key}")))
+                                    .when(on, |b| b.primary())
+                                    .when(!on, |b| b.outline())
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_title_style(key, cx)
+                                    }))
+                            }),
+                    ),
+            )
+            // 主题开关（放映壳记住选择）
+            .child(
+                Button::new("theme-remember")
+                    .when(th.remember, |b| b.primary())
+                    .when(!th.remember, |b| b.outline())
+                    .label(if th.remember { "记住切换：开" } else { "记住切换：关" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme_remember(cx))),
+            )
+    }
+
+    /// 选中元素面板：id / 位置尺寸 / 删除 / 层级
+    fn render_selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let info = self.selected_element().map(|e| {
+            (
+                e.id.clone(),
+                format!("x {}  y {}   {}×{}", e.frame.x, e.frame.y, e.frame.w, e.frame.h),
+                match &e.props {
+                    model::Props::Text { text, size, .. } => {
+                        format!("text · {}px · {}", size, text.chars().take(10).collect::<String>())
+                    }
+                    model::Props::Shape { fill, .. } => format!("shape · {fill}"),
+                    model::Props::Table { rows, header, .. } => {
+                        format!("table · {} 行 × {} 列", rows.len(), header.len().max(1))
+                    }
+                },
+            )
+        });
+
+        v_flex()
+            .gap_1()
+            .child(Label::new("选中元素").text_xs())
+            .child(match info {
+                Some((id, frame, kind)) => v_flex()
+                    .gap_1()
+                    .child(Label::new(id).text_xs())
+                    .child(Label::new(frame).text_xs())
+                    .child(Label::new(kind).text_xs()),
+                None => v_flex().child(Label::new("未选中（点预览里的元素）").text_xs()),
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("del-el")
+                            .outline()
+                            .label("删除")
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                    )
+                    .child(
+                        Button::new("el-up")
+                            .outline()
+                            .label("上移")
+                            .on_click(cx.listener(|this, _, _, cx| this.move_selected(1, cx))),
+                    )
+                    .child(
+                        Button::new("el-down")
+                            .outline()
+                            .label("下移")
+                            .on_click(cx.listener(|this, _, _, cx| this.move_selected(-1, cx))),
+                    ),
+            )
+    }
+    /// 下方面板：选中元素属性（文本框→文字可改 / 方框→X Y W H 可改）+ CSS / JS 命令台
+    fn render_console(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let sel = self.selected_element().map(|e| {
+            let kind = match &e.props {
+                model::Props::Text { .. } => "text",
+                model::Props::Shape { .. } => "shape",
+                model::Props::Table { .. } => "table",
+            };
+            (
+                e.id.clone(),
+                kind,
+                matches!(e.props, model::Props::Text { .. }),
+            )
+        });
+
+        let el_block = match sel {
+            None => v_flex()
+                .child(
+                    Label::new("选中元素：未选中（点预览里的元素）")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element(),
+            Some((id, kind, is_text)) => {
+                let mut col = v_flex().w_full().gap_1().child(
+                    Label::new(format!("选中元素：{id} · {kind}")).text_sm(),
+                );
+                if is_text {
+                    col = col.child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(Label::new("文字").text_xs())
+                            .child(div().w_full().child(Textarea::new(&self.el_text_input))),
+                    );
+                }
+                let field = |name: &'static str, input: &Entity<InputState>| {
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Label::new(name).text_xs())
+                        .child(div().w(px(88.)).child(Input::new(input)))
+                };
+                col = col.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(field("X", &self.el_x_input))
+                        .child(field("Y", &self.el_y_input))
+                        .child(field("W", &self.el_w_input))
+                        .child(field("H", &self.el_h_input)),
+                );
+                col.into_any_element()
+            }
+        };
+
+        v_flex()
+            .id("console")
+            .size_full()
+            .gap_2()
+            .p_3()
+            .overflow_y_scrollbar()
+            .bg(cx.theme().background)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(el_block)
+            .child(Label::new("样式 / 脚本").text_sm())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.css_input)))
+                    .child(
+                        Button::new("apply-css")
+                            .outline()
+                            .label("应用 CSS")
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_css(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.js_input)))
+                    .child(
+                        Button::new("run-js")
+                            .primary()
+                            .icon(IconName::Play)
+                            .label("运行 JS")
+                            .on_click(cx.listener(|this, _, _, cx| this.run_script(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().w(px(180.)).child(Input::new(&self.class_name_input)))
+                    .child(div().flex_1().child(Input::new(&self.class_css_input)))
+                    .child(
+                        Button::new("save-class")
+                            .outline()
+                            .label("保存为类")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_class(cx))),
+                    ),
+            )
+            .child(
+                Label::new(format!(
+                    "已有样式类：{}",
+                    if self.deck.styles.is_empty() {
+                        "（无）".to_string()
+                    } else {
+                        self.deck.styles.keys().cloned().collect::<Vec<_>>().join("  ")
+                    }
+                ))
+                .text_xs(),
+            )
+    }
+}
+
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 选中变化可能来自 IPC（那边拿不到 Window），回填输入框放到 render 里做
+        if self.pending_style_sync {
+            self.pending_style_sync = false;
+            self.sync_style_input(window, cx);
+        }
+        if self.pending_load_sync {
+            self.pending_load_sync = false;
+            self.sync_all_inputs(window, cx);
+            self.push_preview(cx);
+        }
+        if let Some(dir) = self.pending_export_dir.take() {
+            self.export_dir_input
+                .update(cx, |i, cx| i.set_value(dir, window, cx));
+        }
+        // 撤销/重做：只要内存里的 deck 和上次入栈的状态不一样，就安排一步历史
+        // （停手 300ms 才算一步：连续敲字合成一次；不论改动来自哪个入口）
+        if self.deck != self.history_base {
+            self.commit_history_soon(cx);
+        }
+        // 画布工具栏上的「放映界面」下拉：当前开关状态 + 两个回调句柄
+        let chrome_now = self.deck.chrome.clone();
+        let chrome_btn_app = cx.entity();
+        let chrome_btn_open = cx.entity();
+        // 标题跟着当前文件走（每帧设置开销可忽略，避免各处忘记同步）
+        self.set_window_title(window);
+        if self.preview_mode {
+            return self.render_preview_mode(cx).into_any_element();
+        }
+        v_flex()
+            .id("app")
+            .size_full()
+            .on_action(cx.listener(|this, _: &NewDeck, window, cx| {
+                this.new_deck_action(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenDeck, window, cx| this.open_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveDeck, _, cx| this.save(cx)))
+            .on_action(cx.listener(|this, _: &SaveDeckAs, window, cx| {
+                this.path_dialog(PathDialogMode::SaveAs, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExportHtml, window, cx| {
+                this.path_dialog(PathDialogMode::Export, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ImportMarkdown, window, cx| {
+                this.import_markdown(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Ratio169, _, cx| {
+                this.set_canvas_ratio(model::RATIO_16_9.1, model::RATIO_16_9.2, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Ratio43, _, cx| {
+                this.set_canvas_ratio(model::RATIO_4_3.1, model::RATIO_4_3.2, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomFit, _, cx| this.set_preview_zoom(0.0, cx)))
+            .on_action(cx.listener(|this, _: &Zoom100, _, cx| this.set_preview_zoom(1.0, cx)))
+            .on_action(cx.listener(|this, _: &Zoom150, _, cx| this.set_preview_zoom(1.5, cx)))
+            .on_action(cx.listener(|this, _: &ThemeDark, _, cx| this.set_theme_mode("dark", cx)))
+            .on_action(cx.listener(|this, _: &ThemeLight, _, cx| this.set_theme_mode("light", cx)))
+            .on_action(cx.listener(|this, _: &NewSlide, window, cx| this.add_slide(window, cx)))
+            .on_action(cx.listener(|this, _: &DeleteSlide, window, cx| {
+                this.delete_slide(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PrevSlide, window, cx| {
+                let i = this.current.saturating_sub(1);
+                this.select_slide(i, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextSlide, window, cx| {
+                let i = (this.current + 1).min(this.deck.slides.len().saturating_sub(1));
+                this.select_slide(i, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
+            .on_action(cx.listener(|this, _: &Shortcuts, window, cx| this.show_shortcuts(window, cx)))
+            .on_action(cx.listener(|this, _: &About, window, cx| this.show_about(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ModelConfig, window, cx| this.ai_config_dialog(window, cx)),
+            )
+            .child(self.render_menubar(cx))
+            .child(
+                v_flex()
+                    .id("body")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(h_resizable("root")
+                    .child(
+                        resizable_panel()
+                            .size(px(220.))
+                            .size_range(px(180.)..px(360.))
+                            .fixed()
+                            .child(self.render_slides(cx)),
+                    )
+                    .child(
+                        v_resizable("center")
+                            .child(
+                                resizable_panel()
+                                    .child(
+                                        v_flex()
+                                            .size_full()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(Label::new("编辑").text_xs())
+                                                    .child(div().flex_1())
+                                                    .child(
+                                                        Button::new("undo")
+                                                            .ghost()
+                                                            .icon(IconName::Undo)
+                                                            .tooltip("撤销（⌘Z）")
+                                                            .text_color(cx.theme().foreground)
+                                                            .disabled(self.undo_stack.is_empty())
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.undo(cx)
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("redo")
+                                                            .ghost()
+                                                            .icon(IconName::Redo)
+                                                            .tooltip("重做（⇧⌘Z）")
+                                                            .text_color(cx.theme().foreground)
+                                                            .disabled(self.redo_stack.is_empty())
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.redo(cx)
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        // 预览/导出的「放映界面」全局开关（六项默认全开）
+                                                        Button::new("chrome-config")
+                                                            .ghost()
+                                                            .icon(IconName::Settings)
+                                                            .tooltip("放映界面（预览/导出）")
+                                                            .text_color(cx.theme().foreground)
+                                                            .dropdown_menu_with_anchor(
+                                                                Anchor::BottomLeft,
+                                                                move |menu, _, _| {
+                                                                    let ch = chrome_now.clone();
+                                                                    let mut menu = menu
+                                                                        .item(PopupMenuItem::label("放映界面（默认全开）"));
+                                                                    for (key, text, on) in [
+                                                                        ("progress", "顶部进度条", ch.progress),
+                                                                        ("dots", "底部翻页圆点", ch.dots),
+                                                                        ("counter", "右下角页码", ch.counter),
+                                                                        ("nav", "翻页按钮", ch.nav),
+                                                                        ("outline", "目录按钮", ch.outline),
+                                                                        ("hint", "快捷键提示条", ch.hint),
+                                                                    ] {
+                                                                        let app = chrome_btn_app.clone();
+                                                                        menu = menu.item(
+                                                                            PopupMenuItem::new(text)
+                                                                                .checked(on)
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    app.update(
+                                                                                        cx,
+                                                                                        |app, cx| {
+                                                                                            app.toggle_chrome(
+                                                                                                key, cx,
+                                                                                            )
+                                                                                        },
+                                                                                    );
+                                                                                }),
+                                                                        );
+                                                                    }
+                                                                    menu
+                                                                },
+                                                            )
+                                                            .on_open_change(move |open, _, cx| {
+                                                                chrome_btn_open.update(cx, |app, cx| {
+                                                                    app.set_menu_open(*open, cx)
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("enter-preview")
+                                                            .primary()
+                                                            .label("▶ 预览")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| this.enter_preview(cx),
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(self.render_preview_slot(cx))
+                                            .into_any_element(),
+                                    ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(210.))
+                                    .size_range(px(110.)..px(380.))
+                                    .child(self.render_console(cx)),
+                            )
+                            .into_any_element(),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(300.))
+                            .size_range(px(240.)..px(420.))
+                            .fixed()
+                            .child(self.render_chat(cx)),
+                    ),
+                    ),
+            )
+            .child(
+                StatusBar::new()
+                    .left(Label::new(self.status.clone()).text_xs())
+                    .right(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Label::new(format!(
+                                    "{} 页 · 第 {} 页 · 方案：{}{}",
+                                    self.deck.slides.len(),
+                                    self.current + 1,
+                                    self.preview_scheme,
+                                    if self.dirty { " · 未保存" } else { "" }
+                                ))
+                                .text_xs(),
+                            )
+                            .child(
+                                Label::new(version_line())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+            )
+            .into_any_element()
+    }
+}
+
+/// 机器可读的工程 Schema（`docs/deck.schema.json`），编译时内嵌，运行时无需依路径。
+const DECK_SCHEMA_JSON: &str = include_str!("../../docs/deck.schema.json");
+
+/// 软件版本：来自 `Cargo.toml` 的 `version`（单一真相，改 Cargo.toml 即可）
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 工程 Schema 版本：读 `docs/deck.schema.json` 根级的 `"version"`，和 Schema 文件本身单一真相
+pub fn schema_version() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            serde_json::from_str::<serde_json::Value>(DECK_SCHEMA_JSON)
+                .ok()
+                .and_then(|v| v["version"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "?".into())
+        })
+        .as_str()
+}
+
+/// 「v0.1.0 · Schema v0.1.0」：状态栏 / 关于 / 聊天上下文行共用
+fn version_line() -> String {
+    format!("v{APP_VERSION} · Schema v{}", schema_version())
+}
+
+/// 上下文总长度上限（字符）：超了只截末尾并标明，避免把请求撑爆。
+const CHAT_CONTEXT_MAX_CHARS: usize = 160_000;
+
+/// 去掉 JSON 里的无意义空白（字符串内部不动），减少 token。
+fn minify_json(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let (mut in_str, mut esc) = (false, false);
+    for c in src.chars() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 压缩版 Schema（只算一次）
+fn compact_deck_schema() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| minify_json(DECK_SCHEMA_JSON)).as_str()
+}
+
+/// 在整个 deck 里按 id 找元素（连带它所在的 Slide 下标与 id）
+fn find_element<'a>(
+    deck: &'a Deck,
+    id: &str,
+) -> Option<(usize, &'a model::Slide, &'a model::Element)> {
+    for (i, s) in deck.slides.iter().enumerate() {
+        if let Some(el) = s.elements.iter().find(|e| e.id == id) {
+            return Some((i, s, el));
+        }
+    }
+    None
+}
+
+/// 元素的一句话描述：文本框 → 文字前 16 字；方框/表格 → 尺寸
+fn element_brief(deck: &Deck, id: &str) -> String {
+    let Some((_, _, el)) = find_element(deck, id) else {
+        return "（未找到）".into();
+    };
+    match &el.props {
+        model::Props::Text { text, .. } => {
+            let one = text.replace('\n', " ");
+            let t = one.trim();
+            if t.is_empty() {
+                "text（空）".into()
+            } else {
+                format!("text「{}」", truncate_chars(t, 16))
+            }
+        }
+        model::Props::Shape { .. } => format!(
+            "shape {}×{}",
+            fmt_num(el.frame.w),
+            fmt_num(el.frame.h)
+        ),
+        model::Props::Table { rows, .. } => format!("table {}行×{}列", rows.len(), rows.first().map(|r| r.len()).unwrap_or(0)),
+    }
+}
+
+/// 改稿协议：告诉模型它可以直接改内存里的工程（所见即所得）
+const OPS_GUIDE: &str = r#"【改稿协议】
+你可以直接修改当前工程：在回复里放一个 ```json 代码块，内容形如 {"ops":[ ... ]}，
+我会立即把它应用到编辑器（改的是内存里的工程，用户自己按保存才落盘）并刷新预览。
+可用 op（id = 元素 id，slide = 页 id；不填 slide 默认当前页）：
+- {"op":"set_text","id":"s1-e1","text":"新文字"}
+- {"op":"set_frame","id":"s1-e0","x":96,"y":196,"w":120,"h":8}        四个数至少给一个
+- {"op":"set_style","id":"s1-e1","style":{"border":"1px solid #f472b6"}}  整体替换元素 style（属性名/值同 Schema 的 STYLE_WHITELIST）
+- {"op":"set_classes","id":"s1-e1","classes":["card"]}                  只保留已定义的命名样式
+- {"op":"delete_element","id":"s1-e0"}
+- {"op":"add_element","slide":"s1","type":"text","x":96,"y":600,"w":400,"h":60,"text":"新文本","size":28,"weight":400,"color":"var(--fg)","align":"left"}
+- {"op":"add_element","slide":"s1","type":"shape","x":96,"y":600,"w":200,"h":80,"fill":"var(--accent)","radius":12}
+- {"op":"set_slide","slide":"s1","name":"标题","notes":"备注","type":"content","stepMode":"reveal","spotlight":true}
+- {"op":"add_slide","layout":"content","title":"新页标题","body":"正文"}
+一次可给多个 op，按顺序执行；失败的 op 会跳过并在面板里告知原因。
+不需要改稿时不要写 ```json 代码块。"#;
+
+/// 把回复里带 ```json {"ops":[…]} ``` 的代码块改成对内存 deck 的修改。
+///
+/// 返回 `(给人看的正文, 面板提示, 是否改了 deck)`。
+fn apply_reply_ops(deck: &mut Deck, current: usize, reply: &str) -> (String, Option<String>, bool) {
+    let Some((block, cleaned)) = extract_ops_block(reply) else {
+        return (reply.to_string(), None, false);
+    };
+    let v: serde_json::Value = match serde_json::from_str(&block) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                reply.to_string(),
+                Some(format!("改稿 JSON 解析失败，未应用：{e}")),
+                false,
+            );
+        }
+    };
+    let Some(ops) = v.get("ops").and_then(|o| o.as_array()) else {
+        return (reply.to_string(), None, false);
+    };
+    let (ok, errs) = apply_ops(deck, current, ops);
+    let mut notice = format!("已应用 {ok} 项更改到内存里的工程（预览已刷新，未保存）");
+    if !errs.is_empty() {
+        notice.push_str(&format!("；未应用 {}：{}", errs.len(), errs.join("；")));
+    }
+    let shown = cleaned.trim().to_string();
+    let shown = if shown.is_empty() {
+        "（已按上一条回复修改工程）".to_string()
+    } else {
+        shown
+    };
+    (shown, Some(truncate_chars(&notice, 300)), ok > 0)
+}
+
+/// 找出回复里第一个内容带 `ops` 数组的代码块（``` 围栏），返回 `(块内容, 去掉块后的正文)`
+fn extract_ops_block(text: &str) -> Option<(String, String)> {
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("```") {
+        let start = i + rel;
+        let after = &text[start + 3..];
+        let nl = after.find('\n')?;
+        let body_start = start + 3 + nl + 1;
+        let end_rel = text[body_start..].find("```")?;
+        let body_end = body_start + end_rel;
+        let body = &text[body_start..body_end];
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+            if v.get("ops").map(|o| o.is_array()).unwrap_or(false) {
+                let mut cleaned = String::new();
+                cleaned.push_str(&text[..start]);
+                cleaned.push_str(&text[(body_end + 3).min(text.len())..]);
+                return Some((body.to_string(), cleaned));
+            }
+        }
+        i = body_end + 3;
+        if i >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// 在内存 deck 里按 id 找元素（可变）
+fn find_element_mut<'a>(deck: &'a mut Deck, id: &str) -> Option<&'a mut model::Element> {
+    for s in deck.slides.iter_mut() {
+        if let Some(el) = s.elements.iter_mut().find(|e| e.id == id) {
+            return Some(el);
+        }
+    }
+    None
+}
+
+fn jstr(op: &serde_json::Value, k: &str) -> Option<String> {
+    op.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
+fn jnum(op: &serde_json::Value, k: &str) -> Option<f32> {
+    op.get(k).and_then(|v| v.as_f64()).map(|v| v as f32)
+}
+
+fn req_str(op: &serde_json::Value, k: &str) -> Result<String, String> {
+    jstr(op, k).ok_or_else(|| format!("缺少字符串字段 {k}"))
+}
+
+/// 把一组 op 依次应用到 deck，返回 `(成功条数, 失败信息)`
+fn apply_ops(deck: &mut Deck, current: usize, ops: &[serde_json::Value]) -> (usize, Vec<String>) {
+    let mut ok = 0usize;
+    let mut errs: Vec<String> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if let Err(e) = apply_one_op(deck, current, op) {
+            errs.push(format!("#{}{e}", i + 1));
+        } else {
+            ok += 1;
+        }
+    }
+    (ok, errs)
+}
+
+/// 应用单个 op（失败就报错，调用方跳过它继续）
+fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Result<(), String> {
+    let kind = req_str(op, "op")?;
+    match kind.as_str() {
+        "set_text" => {
+            let id = req_str(op, "id")?;
+            let text = req_str(op, "text")?;
+            let el = find_element_mut(deck, &id).ok_or_else(|| format!("找不到元素 {id}"))?;
+            match &mut el.props {
+                model::Props::Text { text: t, .. } => {
+                    *t = text;
+                    Ok(())
+                }
+                _ => Err(format!(" {id} 不是文本元素")),
+            }
+        }
+        "set_frame" => {
+            let id = req_str(op, "id")?;
+            let el = find_element_mut(deck, &id).ok_or_else(|| format!("找不到元素 {id}"))?;
+            let mut n = 0;
+            for (k, slot) in [
+                ("x", &mut el.frame.x),
+                ("y", &mut el.frame.y),
+                ("w", &mut el.frame.w),
+                ("h", &mut el.frame.h),
+            ] {
+                if let Some(v) = jnum(op, k) {
+                    if !v.is_finite() {
+                        return Err(format!(" {id} 的 {k} 不是有效数字"));
+                    }
+                    *slot = v;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err(format!(" set_frame 没给 x/y/w/h"));
+            }
+            if el.frame.w <= 0.0 || el.frame.h <= 0.0 {
+                return Err(format!(" {id} 的 w/h 必须大于 0"));
+            }
+            Ok(())
+        }
+        "set_style" => {
+            let id = req_str(op, "id")?;
+            let obj = op
+                .get("style")
+                .and_then(|s| s.as_object())
+                .ok_or("set_style 需要 style 对象")?;
+            let mut map = model::StyleMap::new();
+            for (k, v) in obj {
+                let val = v.as_str().ok_or_else(|| format!(" {k} 的值必须是字符串"))?;
+                if !model::valid_style_key(k) {
+                    return Err(format!(" 不支持的样式属性 {k}"));
+                }
+                if !model::valid_style_value(val) {
+                    return Err(format!(" {k} 的值不合法"));
+                }
+                map.insert(k.clone(), val.to_string());
+            }
+            let el = find_element_mut(deck, &id).ok_or_else(|| format!("找不到元素 {id}"))?;
+            el.style = map;
+            Ok(())
+        }
+        "set_classes" => {
+            let id = req_str(op, "id")?;
+            let wanted = op
+                .get("classes")
+                .and_then(|c| c.as_array())
+                .ok_or("set_classes 需要 classes 数组")?;
+            let defined: Vec<String> = deck.styles.keys().cloned().collect();
+            let mut keep = Vec::new();
+            for w in wanted {
+                let name = w.as_str().ok_or("classes 里必须是字符串")?.to_string();
+                if !defined.contains(&name) {
+                    return Err(format!(" 未定义的样式类 {name}"));
+                }
+                keep.push(name);
+            }
+            let el = find_element_mut(deck, &id).ok_or_else(|| format!("找不到元素 {id}"))?;
+            el.classes = keep;
+            Ok(())
+        }
+        "delete_element" => {
+            let id = req_str(op, "id")?;
+            let mut hit = false;
+            for s in deck.slides.iter_mut() {
+                let before = s.elements.len();
+                s.elements.retain(|e| e.id != id);
+                if s.elements.len() != before {
+                    hit = true;
+                }
+            }
+            if hit {
+                Ok(())
+            } else {
+                Err(format!(" 找不到元素 {id}"))
+            }
+        }
+        "add_element" => {
+            let slide_id = jstr(op, "slide");
+            let idx = match &slide_id {
+                Some(sid) => deck
+                    .slides
+                    .iter()
+                    .position(|s| &s.id == sid)
+                    .ok_or_else(|| format!(" 找不到页 {sid}"))?,
+                None => current,
+            };
+            let slide = deck
+                .slides
+                .get_mut(idx)
+                .ok_or(" 当前没有这个 Slide")?;
+            let typ = jstr(op, "type").unwrap_or_else(|| "text".into());
+            let new_id = match typ.as_str() {
+                "text" => slide.add_text(),
+                "shape" => slide.add_shape(),
+                other => return Err(format!(" 不支持的 type {other}（只支持 text / shape）")),
+            };
+            let el = slide
+                .elements
+                .iter_mut()
+                .find(|e| e.id == new_id)
+                .ok_or_else(|| " 新建元素失败".to_string())?;
+            for (k, slot) in [
+                ("x", &mut el.frame.x),
+                ("y", &mut el.frame.y),
+                ("w", &mut el.frame.w),
+                ("h", &mut el.frame.h),
+            ] {
+                if let Some(v) = jnum(op, k) {
+                    *slot = v;
+                }
+            }
+            if !el.frame.w.is_finite() || !el.frame.h.is_finite() || el.frame.w <= 0.0 || el.frame.h <= 0.0 {
+                return Err(" 新元素的 w/h 不合法".into());
+            }
+            match &mut el.props {
+                model::Props::Text {
+                    text,
+                    size,
+                    weight,
+                    color,
+                    align,
+                } => {
+                    if let Some(v) = jstr(op, "text") {
+                        *text = v;
+                    }
+                    if let Some(v) = jnum(op, "size") {
+                        *size = v;
+                    }
+                    if let Some(v) = jnum(op, "weight") {
+                        *weight = v as u32;
+                    }
+                    if let Some(v) = jstr(op, "color") {
+                        *color = v;
+                    }
+                    if let Some(v) = jstr(op, "align") {
+                        *align = v;
+                    }
+                }
+                model::Props::Shape { fill, radius } => {
+                    if let Some(v) = jstr(op, "fill") {
+                        *fill = v;
+                    }
+                    if let Some(v) = jnum(op, "radius") {
+                        *radius = v;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        "set_slide" => {
+            let sid = req_str(op, "slide")?;
+            let slide = deck
+                .slides
+                .iter_mut()
+                .find(|s| s.id == sid)
+                .ok_or_else(|| format!(" 找不到页 {sid}"))?;
+            if let Some(v) = jstr(op, "name") {
+                slide.name = v;
+            }
+            if let Some(v) = jstr(op, "notes") {
+                slide.notes = v;
+            }
+            if let Some(v) = jstr(op, "type") {
+                slide.kind = v;
+            }
+            if let Some(v) = jstr(op, "stepMode") {
+                slide.step_mode = v;
+            }
+            if let Some(v) = op.get("spotlight").and_then(|v| v.as_bool()) {
+                slide.spotlight = v;
+            }
+            Ok(())
+        }
+        "add_slide" => {
+            let id = deck.next_slide_id();
+            let layout = jstr(op, "layout").unwrap_or_else(|| "content".into());
+            let title = jstr(op, "title").unwrap_or_default();
+            let body = jstr(op, "body").unwrap_or_default();
+            let slide = model::make_slide(&layout, &id, &title, &body);
+            deck.slides.push(slide);
+            Ok(())
+        }
+        other => Err(format!(" 未知 op {other}")),
+    }
+}
+
+/// 组装发给大模型的上下文：
+///   1. 工程文件 JSON Schema（字段规范：能写什么、怎么写）
+///   2. 当前已加载 Deck 的设置与**全部 Slide**（含每个元素）
+///   3. 用户手动点选加入的元素（`ctx_ids`）
+///   4. 改稿协议（`ops`）
+fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("【工程文件 JSON Schema（docs/deck.schema.json，压缩版）】\n");
+    out.push_str(compact_deck_schema());
+    out.push_str("\n\n");
+
+    let head = serde_json::json!({
+        "version": deck.version,
+        "meta": deck.meta,
+        "theme": deck.theme,
+        "styles": deck.styles,
+        "chrome": deck.chrome,
+        "transition": deck.transition,
+        "autoplay": deck.autoplay,
+        "css": deck.css,
+        "js": deck.js,
+    });
+    out.push_str(&format!(
+        "【当前工程：{}（画布 {}x{}）：{} 页，当前第 {} 页】\n",
+        deck.meta.title,
+        deck.meta.w,
+        deck.meta.h,
+        deck.slides.len(),
+        current + 1
+    ));
+    out.push_str("── deck 级设置（meta / theme / styles / chrome / transition / autoplay / css / js）──\n");
+    out.push_str(&minify_json(&head.to_string()));
+    out.push('\n');
+
+    if deck.slides.is_empty() {
+        out.push_str("（当前没有 Slide）\n");
+    } else {
+        out.push_str("── slides（全部页面，含元素 frame / props / style / step / classes / action）──\n");
+        for (i, s) in deck.slides.iter().enumerate() {
+            let mark = if i == current { "  ← 当前页" } else { "" };
+            let json = serde_json::to_string(s)
+                .map(|j| minify_json(&j))
+                .unwrap_or_else(|e| format!("（序列化失败：{e}）"));
+            out.push_str(&format!("Slide {} / id={} / layout={}{}\n{}", i + 1, s.id, s.layout, mark, json));
+            out.push('\n');
+        }
+    }
+
+    if !ctx_ids.is_empty() {
+        out.push_str("\n── 用户点选加入的元素（重点看这些）──\n");
+        for idd in ctx_ids {
+            match find_element(deck, idd) {
+                Some((si, slide, el)) => {
+                    let json = serde_json::to_string(el)
+                        .map(|j| minify_json(&j))
+                        .unwrap_or_else(|e| format!("（序列化失败：{e}）"));
+                    out.push_str(&format!(
+                        "Slide {} / id={} / 元素={}\n{}\n",
+                        si + 1,
+                        slide.id,
+                        idd,
+                        json
+                    ));
+                }
+                None => out.push_str(&format!("（已不存在的元素：{idd}）\n")),
+            }
+        }
+    }
+
+    out.push_str("\n\n");
+    out.push_str(OPS_GUIDE);
+
+    if out.chars().count() > CHAT_CONTEXT_MAX_CHARS {
+        let cut: String = out.chars().take(CHAT_CONTEXT_MAX_CHARS).collect();
+        out = format!("{cut}\n…（上下文超长，已截断）");
+    }
+    out
+}
+
+/// 调 OpenAI 兼容的 `/chat/completions`（走系统的 `curl`，不引额外依赖）。
+///
+/// `context` 是附在 system 消息后面的工程上下文（Schema + 全部 Slide），
+/// `history` 是按时间顺序的 `(role, content)`，role = `"user"` / `"assistant"`。
+/// 成功返回助手文本；失败返回可读的错误信息（不含 API Key）。
+fn call_model(
+    cfg: &store::AiConfig,
+    context: Option<&str>,
+    history: &[(String, String)],
+) -> Result<String, String> {
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("接口地址为空（配置 → 大模型配置…）".into());
+    }
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let mut messages: Vec<serde_json::Value> = Vec::new();
+    // system 消息 = 系统提示词 + 工程上下文（Schema + 全部 Slide）
+    let mut sys = cfg.system_prompt.trim().to_string();
+    if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
+        if !sys.is_empty() {
+            sys.push_str("\n\n");
+        }
+        sys.push_str(ctx);
+    }
+    if !sys.is_empty() {
+        messages.push(serde_json::json!({
+            "role": "system",
+            "content": sys,
+        }));
+    }
+    for (role, content) in history {
+        messages.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    let body = serde_json::json!({
+        "model": cfg.model.trim(),
+        "messages": messages,
+        "stream": false,
+    })
+    .to_string();
+
+    let mut child = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "180",
+            "-X",
+            "POST",
+            &url,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            &format!("Authorization: Bearer {}", cfg.api_key.trim()),
+            "--data-binary",
+            "@-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 curl 失败：{e}"))?;
+    use std::io::Write as _;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 curl 失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() && stdout.trim().is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        return Err(format!("请求失败：{}", err.trim().lines().last().unwrap_or("curl 出错")));
+    }
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .map_err(|_| format!("返回不是 JSON：{}", truncate_chars(&stdout, 300)))?;
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| err.as_str())
+            .unwrap_or("未知错误");
+        return Err(format!("模型报错：{msg}"));
+    }
+    let text = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+    if text.trim().is_empty() {
+        return Err(format!("模型没给内容：{}", truncate_chars(&stdout, 300)));
+    }
+    Ok(text.trim().to_string())
+}
+
+fn fmt_num(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    let t: String = s.chars().take(n).collect();
+    if s.chars().count() > n {
+        format!("{t}…")
+    } else {
+        t
+    }
+}
+
+fn main() {
+    // 命令行：gpui-kit-demo [工程文件 | 目录]
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "用法: {} [工程文件 | 目录]\n\
+             \n\
+             不给参数            → 打开 decks/deck.hppt.json（不存在则新建）\n\
+             传目录              → 打开 <目录>/deck.hppt.json\n\
+             传 *.hppt.json      → 直接打开该工程文件\n\
+             保存 / 导出          → 都跟着当前工程文件走（导出为同目录 <名字>.html）",
+            args.first().map(String::as_str).unwrap_or("gpui-kit-demo")
+        );
+        return;
+    }
+
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        // 菜单里就能看到这些快捷键提示（菜单项绑定了 Action）
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", NewDeck, None),
+            KeyBinding::new("cmd-o", OpenDeck, None),
+            KeyBinding::new("cmd-s", SaveDeck, None),
+            KeyBinding::new("cmd-shift-s", SaveDeckAs, None),
+            KeyBinding::new("cmd-e", ExportHtml, None),
+            KeyBinding::new("cmd-m", NewSlide, None),
+            KeyBinding::new("cmd-alt-left", PrevSlide, None),
+            KeyBinding::new("cmd-alt-right", NextSlide, None),
+            KeyBinding::new("cmd-shift-p", TogglePreview, None),
+            KeyBinding::new("cmd-z", Undo, None),
+            KeyBinding::new("cmd-shift-z", Redo, None),
+        ]);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(740.)), cx)),
+            ..Default::default()
+        };
+
+        gpui_kit::open_window(window_options, cx, |window, cx| App::new(window, cx))
+            .detach_and_log_err(cx);
+    });
+}
+
+#[cfg(test)]
+mod ops_tests {
+    // 注意：不能用 `use super::*`（会把 gpui 的 `#[test]` 宏带进来），只引需要的符号
+    use crate::model;
+    use crate::model::Deck;
+    use crate::apply_reply_ops;
+
+    fn first_text_id(d: &Deck) -> String {
+        d.slides[0]
+            .elements
+            .iter()
+            .find(|e| matches!(e.props, model::Props::Text { .. }))
+            .expect("第一页应有文本元素")
+            .id
+            .clone()
+    }
+
+    fn first_shape_id(d: &Deck) -> String {
+        d.slides[0]
+            .elements
+            .iter()
+            .find(|e| matches!(e.props, model::Props::Shape { .. }))
+            .expect("第一页应有方框元素")
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn applies_ops_and_strips_json_block() {
+        let mut d = model::new_deck();
+        let tid = first_text_id(&d);
+        let reply = format!(
+            "我改了两处：\n```json\n{{\"ops\":[\
+             {{\"op\":\"set_text\",\"id\":\"{tid}\",\"text\":\"新标题\"}},\
+             {{\"op\":\"set_frame\",\"id\":\"{tid}\",\"x\":10,\"y\":20,\"w\":300,\"h\":80}}]}}\n```\n其余不变"
+        );
+        let (shown, notice, changed) = apply_reply_ops(&mut d, 0, &reply);
+        assert!(changed);
+        assert!(shown.contains("我改了两处") && shown.contains("其余不变"));
+        assert!(!shown.contains("```"), "代码块应被剥掉：{shown}");
+        let n = notice.unwrap_or_default();
+        assert!(n.contains("已应用 2 项"), "{n}");
+        let el = d.slides[0].elements.iter().find(|e| e.id == tid).unwrap();
+        assert_eq!((el.frame.x, el.frame.y, el.frame.w, el.frame.h), (10.0, 20.0, 300.0, 80.0));
+        match &el.props {
+            model::Props::Text { text, .. } => assert_eq!(text, "新标题"),
+            other => panic!("应是文本元素：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_reply_changes_nothing() {
+        let mut d = model::new_deck();
+        let before = serde_json::to_string(&d).unwrap();
+        let (shown, notice, changed) = apply_reply_ops(&mut d, 0, "就聊聊，不改稿。");
+        assert!(!changed && notice.is_none());
+        assert_eq!(shown, "就聊聊，不改稿。");
+        assert_eq!(serde_json::to_string(&d).unwrap(), before);
+    }
+
+    #[test]
+    fn bad_op_is_skipped_and_reported() {
+        let mut d = model::new_deck();
+        let sid = first_shape_id(&d);
+        let reply = format!(
+            "```json\n{{\"ops\":[\
+             {{\"op\":\"set_text\",\"id\":\"{sid}\",\"text\":\"x\"}},\
+             {{\"op\":\"set_frame\",\"id\":\"nope\",\"x\":1}},\
+             {{\"op\":\"add_slide\",\"layout\":\"content\",\"title\":\"AI 新页\",\"body\":\"正文\"}}]}}\n```"
+        );
+        let before = d.slides.len();
+        let (_, notice, changed) = apply_reply_ops(&mut d, 0, &reply);
+        assert!(changed);
+        let n = notice.unwrap_or_default();
+        assert!(n.contains("已应用 1 项"), "{n}");
+        assert!(n.contains("不是文本元素"), "{n}");
+        assert!(n.contains("找不到元素 nope"), "{n}");
+        assert_eq!(d.slides.len(), before + 1, "add_slide 应生效");
+        assert_eq!(d.slides.last().unwrap().name.len(), 0);
+    }
+
+    #[test]
+    fn add_and_delete_element_and_set_classes() {
+        let mut d = model::new_deck();
+        d.styles.insert("card".into(), {
+            let mut m = model::StyleMap::new();
+            m.insert("padding".into(), "24px".into());
+            m
+        });
+        let reply = "```json\n{\"ops\":[\
+            {\"op\":\"add_element\",\"slide\":\"s1\",\"type\":\"text\",\"x\":50,\"y\":60,\"w\":400,\"h\":70,\"text\":\"AI 加的\",\"size\":32},\
+            {\"op\":\"set_classes\",\"id\":\"s1-e1\",\"classes\":[\"card\"]}]}\n```";
+        let (_, notice, changed) = apply_reply_ops(&mut d, 0, reply);
+        assert!(changed, "{notice:?}");
+        let added = d.slides[0]
+            .elements
+            .iter()
+            .find(|e| matches!(&e.props, model::Props::Text { text, .. } if text == "AI 加的"))
+            .expect("应新增文本元素");
+        assert_eq!((added.frame.x, added.frame.y, added.frame.w, added.frame.h), (50.0, 60.0, 400.0, 70.0));
+        assert!(d.slides[0].elements.iter().any(|e| e.id == "s1-e1" && e.classes == vec!["card".to_string()]));
+
+        // 再删掉刚加的元素
+        let aid = added.id.clone();
+        let reply2 = format!("```json\n{{\"ops\":[{{\"op\":\"delete_element\",\"id\":\"{aid}\"}}]}}\n```");
+        let (_, _, changed2) = apply_reply_ops(&mut d, 0, &reply2);
+        assert!(changed2);
+        assert!(!d.slides[0].elements.iter().any(|e| e.id == aid));
+    }
+
+    #[test]
+    fn versions_are_recorded() {
+        // 软件版本来自 Cargo.toml，Schema 版本来自 deck.schema.json 根级 "version"，二者都必须是 x.y.z
+        fn semver_ok(s: &str) -> bool {
+            let parts: Vec<&str> = s.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        }
+        assert!(
+            semver_ok(crate::APP_VERSION),
+            "APP_VERSION = {}",
+            crate::APP_VERSION
+        );
+        let sv = crate::schema_version();
+        assert!(semver_ok(sv), "schema version = {sv}");
+        assert_eq!(
+            crate::version_line(),
+            format!("v{} · Schema v{}", crate::APP_VERSION, sv)
+        );
+    }
+}

@@ -1,0 +1,50 @@
+<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0"><script>const TARGET = "file:///Users/stephencui/Documents/Projects/my-hppt-ide/bench/reference.export.html#1";</script><script>
+(function () {
+  const out = {};
+  const frame = document.createElement('iframe');
+  frame.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;border:0';
+  frame.src = "file:///Users/stephencui/Documents/Projects/my-hppt-ide/bench/reference.export.html#1";
+  document.body.style.margin = '0';
+  document.body.appendChild(frame);
+  frame.onload = function () {
+    setTimeout(function () {
+      const doc = frame.contentDocument, win = frame.contentWindow;
+      const R = (e) => { if (!e) return null; const r = e.getBoundingClientRect();
+        return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; };
+      const C = (e, ...props) => { if (!e) return null; const c = win.getComputedStyle(e);
+        return props.map((p) => c.getPropertyValue(p)).join('|'); };
+      const hint = doc.querySelector('.hint');
+      out.hintText = hint ? hint.textContent.trim() : null;
+      out.hintRect = R(hint);
+      out.navRect = R(doc.querySelector('.nav'));
+      out.counterRect = R(doc.querySelector("#pg"));
+      out.themeRect = R(doc.querySelector("#theme-btn"));
+      out.obtnRect = R(doc.querySelector("#outline-btn"));
+      // 取第 2 个圆点：第 1 个是当前页（.on 会 scale(1.25)），量不到基准直径
+      const d0 = doc.querySelector('.dots i:nth-child(2)');
+      out.dotSize = d0 ? Math.round(d0.getBoundingClientRect().width) : null;
+      out.navBtn = C(doc.querySelector('.nav button'), 'font-size', 'padding-top', 'padding-left', 'border-radius');
+      out.hintCss = C(hint, 'font-size', 'backdrop-filter', 'white-space');
+      // 进度条：含量「已走部分」（参考是 .progress 自己，我们是 #progress 里的 <i>）
+      const barFill = doc.querySelector("#progress i");
+      out.barFill = barFill ? (barFill.style.width || Math.round(barFill.getBoundingClientRect().width) + 'px') : null;
+      const barBox = barFill ? barFill.parentElement : null;
+      out.barTrack = barBox ? Math.round(barBox.getBoundingClientRect().width) : null;
+      const btn = doc.querySelector("#outline-btn"); if (btn) btn.click();
+      setTimeout(function () {
+        const ol = doc.querySelector("#outline"), li = ol.querySelector('li'), h3 = ol.querySelector('h3');
+        out.ol = { bg: C(ol, 'background-color'), ac: C(ol, 'align-content'), z: C(ol, 'z-index'),
+                   innerMax: C(doc.querySelector("#outline-inner"), 'max-width') };
+        out.li = { font: C(li, 'font-size'), pad: C(li, 'padding-top', 'padding-left') };
+        out.h3 = { font: C(h3, 'font-size', 'font-weight', 'color') };
+        // 注意：pre 要挂在**外层**文档上，--dump-dom 才看得到（iframe 内的 DOM 不在 dump 里）
+        const pre = document.createElement('pre');
+        pre.id = 'probe-result';
+        pre.textContent = JSON.stringify(out);
+        document.body.appendChild(pre);
+      }, 300);
+    }, 400);
+  };
+})();
+</script></body></html>

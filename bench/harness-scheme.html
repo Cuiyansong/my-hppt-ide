@@ -1,0 +1,61 @@
+<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0"><script>const TARGET = "file:///Users/stephencui/Documents/Projects/my-hppt-ide/bench/reference.export.html#1";</script><script>
+(function () {
+  var out = {};
+  var frame = document.createElement('iframe');
+  frame.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:720px;border:0';
+  frame.src = TARGET;
+  document.body.style.margin = '0';
+  document.body.appendChild(frame);
+  frame.onload = function () {
+    setTimeout(function () {
+      var doc = frame.contentDocument, win = frame.contentWindow;
+      var root = doc.documentElement;
+      out.schemes = (win.__schemes || []).slice();
+      out.loadTheme = root.dataset.theme;
+
+      var read = function () {
+        var cs = win.getComputedStyle(root);
+        var stage = doc.querySelector('.stage') || doc.body;
+        // 渐变文字的画布在内层 span（`.c-h1-grad > .tx > span`）上，量它才准
+        var h1 = doc.querySelector('.c-h1-grad > .tx > span') || doc.querySelector('.c-h1-grad');
+        var card = doc.querySelector('.c-card');
+        var g = function (el, p) { return el ? win.getComputedStyle(el).getPropertyValue(p) : null; };
+        return {
+          bg: cs.getPropertyValue('--bg').trim(),
+          fg: cs.getPropertyValue('--fg').trim(),
+          accent: cs.getPropertyValue('--accent').trim(),
+          muted: cs.getPropertyValue('--muted').trim(),
+          fontBody: cs.getPropertyValue('--font-body').trim(),
+          stageBg: g(stage, 'background-color'),
+          h1color: g(h1, 'color'),
+          h1bg: g(h1, 'background-image'),
+          cardRadius: card ? win.getComputedStyle(card).borderTopLeftRadius : null,
+          cardBlur: g(card, 'backdrop-filter')
+        };
+      };
+
+      out.byScheme = {};
+      out.schemes.forEach(function (id) {
+        root.dataset.theme = id;
+        out.byScheme[id] = read();
+      });
+
+      // T 键循环一圈
+      root.dataset.theme = out.schemes[0];
+      var seen = [];
+      for (var k = 0; k < out.schemes.length; k++) {
+        seen.push(root.dataset.theme);
+        doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 't', bubbles: true }));
+      }
+      seen.push(root.dataset.theme);
+      out.cycle = seen;
+
+      var pre = document.createElement('pre');
+      pre.id = 'probe-result';
+      pre.textContent = JSON.stringify(out);
+      document.body.appendChild(pre);
+    }, 500);
+  };
+})();
+</script></body></html>

@@ -1,0 +1,66 @@
+<!doctype html><html><head><meta charset="utf-8"></head>
+<body style="margin:0"><script>const TARGET = "file:///Users/stephencui/Documents/Projects/my-hppt-ide/bench/reference.export.html#3";</script><script>
+(function () {
+  var out = {};
+  var frame = document.createElement('iframe');
+  frame.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:720px;border:0';
+  frame.src = TARGET;
+  document.body.style.margin = '0';
+  document.body.appendChild(frame);
+  frame.onload = function () {
+    setTimeout(function () {
+      var doc = frame.contentDocument, win = frame.contentWindow;
+      var slides = [].slice.call(doc.querySelectorAll('.slide'));
+      var cur = function () {
+        return slides.findIndex(function (s) {
+          return s.classList.contains('active') || s.classList.contains('on');
+        });
+      };
+      var tocIdx = slides.findIndex(function (s) { return s.getAttribute('data-type') === 'toc'; });
+      out.tocPage = tocIdx + 1;
+      var toc = slides[tocIdx];
+      // 每个条目取「文字」和它的跳转元素（shape + 数字 + 文本三个元素共享同一个 data-goto）
+      var seen = {}, cases = [];
+      [].slice.call(toc.querySelectorAll('[data-action="goto"]')).forEach(function (a) {
+        var id = a.getAttribute('data-goto');
+        if (id in seen) return;
+        seen[id] = 1;
+        // 同组里最长的那段文字就是条目名（如「认识 Pi」）
+        var label = '';
+        [].slice.call(toc.querySelectorAll('[data-action="goto"]')).forEach(function (b) {
+          if (b.getAttribute('data-goto') === id && b.textContent.trim().length > label.length) {
+            label = b.textContent.trim();
+          }
+        });
+        a.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+        var k = cur();
+        cases.push({
+          goto: id,
+          label: label,
+          landed: k + 1,
+          title: slides[k].getAttribute('data-title'),
+          type: slides[k].getAttribute('data-type'),
+          pg: (doc.getElementById('pg') || {}).textContent || ''
+        });
+      });
+      out.cases = cases;
+
+      // 目录抽屉（O 键）点第 3 项 → 应落在第 3 页
+      doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'o', bubbles: true }));
+      setTimeout(function () {
+        var li = doc.querySelectorAll('#outline li, .outline li')[2];
+        var res = null;
+        if (li) {
+          li.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+          res = cur() + 1;
+        }
+        out.outlineJump = res;
+        var pre = document.createElement('pre');
+        pre.id = 'probe-result';
+        pre.textContent = JSON.stringify(out);
+        document.body.appendChild(pre);
+      }, 250);
+    }, 400);
+  };
+})();
+</script></body></html>

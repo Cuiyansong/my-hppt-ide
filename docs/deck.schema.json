@@ -1,0 +1,1067 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://my-hppt-ide.local/deck.schema.json",
+  "version": "0.1.0",
+  "title": "my-hppt-ide deck",
+  "description": "工程文件 decks/deck.hppt.json —— JSON 是唯一真相，预览与导出都从它派生。未知字段会被 serde 忽略（向前兼容）。",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1,
+      "description": "格式版本，目前恒为 1"
+    },
+    "meta": {
+      "$ref": "#/$defs/Meta"
+    },
+    "theme": {
+      "$ref": "#/$defs/Theme"
+    },
+    "css": {
+      "type": "string",
+      "default": "",
+      "description": "用户 CSS（样式控制台那份）。预览注入 <style id=\"user-css\">，导出原样带上；文档顺序在元素规则之后，可覆盖元素类规则。"
+    },
+    "js": {
+      "type": "string",
+      "default": "",
+      "description": "用户 JS（脚本控制台那份）。每次 apply 后重跑；导出时在翻页脚本前执行（try/catch 包裹）。需幂等。"
+    },
+    "slides": {
+      "type": "array",
+      "default": [],
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Slide"
+      },
+      "description": "至少 1 页（validate 检查）"
+    },
+    "styles": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": {
+        "$ref": "#/$defs/StyleMap"
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/ClassName"
+      },
+      "description": "命名样式（类）表：名字 → CSS 声明。渲染成 .c-{name}{…}，所有页共用；元素用 classes 引用。"
+    },
+    "chrome": {
+      "type": "object",
+      "default": {},
+      "description": "放映界面（chrome）开关；缺省全开（六个开关默认都为 true）",
+      "additionalProperties": false,
+      "properties": {
+        "progress": {
+          "type": "boolean",
+          "default": true,
+          "description": "顶部进度条"
+        },
+        "dots": {
+          "type": "boolean",
+          "default": true,
+          "description": "底部圆点导航（可点击跳页）"
+        },
+        "counter": {
+          "type": "boolean",
+          "default": true,
+          "description": "右下角 3 / 25 计数器"
+        },
+        "nav": {
+          "type": "boolean",
+          "default": true,
+          "description": "上一页/下一页按钮"
+        },
+        "outline": {
+          "type": "boolean",
+          "default": true,
+          "description": "目录抽屉（O 键 / ☰ 按钮）"
+        },
+        "hint": {
+          "type": "boolean",
+          "default": true,
+          "description": "左下角快捷键提示条"
+        }
+      }
+    },
+    "transition": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": false,
+      "description": "翻页过渡（导出壳用 opacity+visibility+translate 实现）",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "fade",
+            "slide-y",
+            "slide-x",
+            "none"
+          ],
+          "default": "slide-y"
+        },
+        "distance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 240,
+          "default": 14,
+          "description": "位移 px"
+        },
+        "duration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3000,
+          "default": 340,
+          "description": "时长 ms"
+        },
+        "easing": {
+          "type": "string",
+          "default": "ease",
+          "description": "CSS timing-function"
+        },
+        "directionAware": {
+          "type": "boolean",
+          "default": true,
+          "description": "前进从下/右进、后退从上/左进（导出壳给进入页加 .from-top）"
+        }
+      }
+    },
+    "autoplay": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": false,
+      "description": "自动播放（导出壳 P 键 / 播放按钮）",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "为 true 时导出壳渲染播放按钮并响应 P 键"
+        },
+        "autoStart": {
+          "type": "boolean",
+          "default": false,
+          "description": "载入后自动开始播放"
+        },
+        "autoStartDelay": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 0.8,
+          "description": "autoStart 的延迟秒数"
+        },
+        "defaultDuration": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 60,
+          "default": 2.0,
+          "description": "每个步骤停留秒数"
+        },
+        "slideDelay": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 1.5,
+          "description": "步骤走完到翻页的停顿秒数"
+        },
+        "slides": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SlideAutoplay"
+          },
+          "description": "按 slide id 覆盖：focus / order / durations"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "Color": {
+      "type": "string",
+      "pattern": "^(#[0-9a-fA-F]{6}|var\\(--[A-Za-z0-9-]+\\)|transparent)$",
+      "description": "只接受 #rrggbb（6 位）、var(--token) 或 transparent。命名色（white/red）会被 validate 拒绝。"
+    },
+    "Meta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "title": {
+          "type": "string",
+          "default": "未命名演示",
+          "description": "导出 HTML 的 <title>"
+        },
+        "w": {
+          "type": "number",
+          "default": 1280,
+          "minimum": 1,
+          "description": "画布宽（px，逻辑坐标）"
+        },
+        "h": {
+          "type": "number",
+          "default": 720,
+          "minimum": 1,
+          "description": "画布高（px，逻辑坐标）"
+        }
+      }
+    },
+    "Theme": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "colors": {
+          "$ref": "#/$defs/Colors"
+        },
+        "fonts": {
+          "$ref": "#/$defs/Fonts"
+        },
+        "light": {
+          "$ref": "#/$defs/LightColors"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "dark",
+            "light"
+          ],
+          "default": "dark",
+          "description": "初始主题（写进 <html data-theme>）；dark=用 colors，light=用 light 覆盖"
+        },
+        "remember": {
+          "type": "boolean",
+          "default": true,
+          "description": "用 localStorage['hppt-theme'] 记住用户切过的主题；false 则每次打开都回到 mode"
+        },
+        "vars": {
+          "type": "object",
+          "default": {},
+          "description": "额外主题变量：名字（不带 --）→ 值，输出成 :root{--名字:值}",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "Colors": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "输出成 CSS 变量 --bg / --fg / --accent / --muted",
+      "properties": {
+        "bg": {
+          "$ref": "#/$defs/Color",
+          "default": "#0f172a"
+        },
+        "fg": {
+          "$ref": "#/$defs/Color",
+          "default": "#e2e8f0"
+        },
+        "accent": {
+          "$ref": "#/$defs/Color",
+          "default": "#38bdf8"
+        },
+        "muted": {
+          "$ref": "#/$defs/Color",
+          "default": "#94a3b8"
+        }
+      }
+    },
+    "Fonts": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "输出成 CSS 变量 --font-heading / --font-body",
+      "properties": {
+        "heading": {
+          "type": "string",
+          "default": "system-ui, -apple-system, \"PingFang SC\", sans-serif"
+        },
+        "body": {
+          "type": "string",
+          "default": "system-ui, -apple-system, \"PingFang SC\", sans-serif"
+        }
+      }
+    },
+    "Slide": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "全 deck 唯一，如 s1 / s2"
+        },
+        "layout": {
+          "type": "string",
+          "enum": [
+            "title",
+            "content",
+            "closing"
+          ],
+          "default": "content",
+          "description": "版式标记（title/内容/closing）。仅作语义记录与再版式化的依据，渲染不依赖它。"
+        },
+        "notes": {
+          "type": "string",
+          "default": "",
+          "description": "演讲者备注"
+        },
+        "elements": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Element"
+          },
+          "description": "数组顺序即 z 序：越靠后越在上面"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "cover",
+            "section",
+            "toc",
+            "content",
+            "thanks"
+          ],
+          "description": "渲染语义页型（输出成 <section data-type>）。留空则由 layout 推导：title→cover / closing→thanks / 其它→content。"
+        },
+        "name": {
+          "type": "string",
+          "description": "大纲/目录用的标题（输出成 data-title）。留空则取第一个文本元素首行，再否则用 id。"
+        },
+        "stepMode": {
+          "type": "string",
+          "enum": [
+            "none",
+            "reveal",
+            "focus"
+          ],
+          "default": "none",
+          "description": "步骤模式：none=普通翻页；reveal=带 data-step 的元素逐个出现；focus=全部在场再轮流高亮"
+        },
+        "spotlight": {
+          "type": "boolean",
+          "default": false,
+          "description": "存在当前步/聚焦项时，把其余已显示的元素淡化到 opacity .34"
+        }
+      }
+    },
+    "Element": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "frame",
+        "props"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "全 deck 唯一（跨页也唯一），如 s1-e1 / s1-x3"
+        },
+        "frame": {
+          "$ref": "#/$defs/Frame"
+        },
+        "props": {
+          "$ref": "#/$defs/Props"
+        },
+        "style": {
+          "$ref": "#/$defs/StyleMap",
+          "description": "元素级 CSS（覆盖顺序：props < 命名样式类 < 元素 style < 用户全局 css）"
+        },
+        "classes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ClassName"
+          },
+          "description": "引用的命名样式名（对应 deck.styles 的键，DOM 上输出成 c-{name} 类）。未定义的类会被 validate 拒绝。"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50,
+          "default": 0,
+          "description": "第 N 步出现（1 起；0/缺省 = 一开始就在）。同一步号的元素一起出现"
+        },
+        "focusable": {
+          "type": "boolean",
+          "default": false,
+          "description": "属于卡片/指标类：focus 模式下的高亮候选（data-focusable）"
+        },
+        "stepEffect": {
+          "type": "string",
+          "enum": [
+            "fade-up",
+            "fade",
+            "none"
+          ],
+          "default": "fade-up",
+          "description": "出现效果：fade-up=淡入+上移 14px（默认）；fade=只淡入；none=直接出现"
+        },
+        "action": {
+          "$ref": "#/$defs/Action",
+          "description": "点击行为（S5）"
+        },
+        "focusGroup": {
+          "type": "string",
+          "description": "聚焦分组：同组元素一起高亮/一起淡化（扁平模型里“卡片=底+文字”靠它）"
+        },
+        "foldable": {
+          "$ref": "#/$defs/Foldable",
+          "description": "折叠开关（S5）"
+        },
+        "states": {
+          "$ref": "#/$defs/States",
+          "description": "hover / active 交互态（S5）"
+        },
+        "transition": {
+          "$ref": "#/$defs/StateTransition",
+          "description": "交互态过渡（S5）"
+        }
+      }
+    },
+    "Frame": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "description": "画布绝对坐标（px，1280×720 设计坐标系）。缩放只在展示层做 transform: scale(k)，不进模型。",
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number",
+          "minimum": 0
+        },
+        "h": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rot": {
+          "type": "number",
+          "default": 0,
+          "description": "旋转角度（deg），渲染成 transform: rotate()"
+        }
+      }
+    },
+    "Props": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TextProps"
+        },
+        {
+          "$ref": "#/$defs/ShapeProps"
+        },
+        {
+          "$ref": "#/$defs/TableProps"
+        }
+      ]
+    },
+    "TextProps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "text",
+        "size",
+        "weight",
+        "color",
+        "align"
+      ],
+      "properties": {
+        "type": {
+          "const": "text"
+        },
+        "text": {
+          "type": "string",
+          "description": "纯文本；换行直接存 \\n（渲染为 white-space: pre-wrap）"
+        },
+        "size": {
+          "type": "number",
+          "minimum": 6,
+          "maximum": 400,
+          "description": "字号 px"
+        },
+        "weight": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 900,
+          "description": "字重（400/700 常用）"
+        },
+        "color": {
+          "$ref": "#/$defs/Color"
+        },
+        "align": {
+          "type": "string",
+          "enum": [
+            "left",
+            "center",
+            "right"
+          ]
+        }
+      }
+    },
+    "ShapeProps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "fill",
+        "radius"
+      ],
+      "properties": {
+        "type": {
+          "const": "shape"
+        },
+        "fill": {
+          "$ref": "#/$defs/Fill"
+        },
+        "radius": {
+          "type": "number",
+          "minimum": 0,
+          "description": "圆角 px"
+        }
+      }
+    },
+    "Fill": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Color"
+        },
+        {
+          "type": "string",
+          "pattern": "^(linear|radial|conic)-gradient\\(.+)$",
+          "description": "渐变：linear-gradient(135deg,#38bdf8,#818cf8) 之类；不接受 url()"
+        }
+      ]
+    },
+    "StyleMap": {
+      "type": "object",
+      "default": {},
+      "description": "CSS 声明表：属性名（CSS 名，白名单内）→ CSS 值。元素 style 与命名样式（deck.styles 的值）共用这个结构。",
+      "propertyNames": {
+        "enum": [
+          "background",
+          "background-color",
+          "background-image",
+          "background-size",
+          "background-position",
+          "background-repeat",
+          "background-clip",
+          "background-blend-mode",
+          "border",
+          "border-width",
+          "border-style",
+          "border-color",
+          "border-radius",
+          "border-top",
+          "border-right",
+          "border-bottom",
+          "border-left",
+          "border-top-left-radius",
+          "border-top-right-radius",
+          "border-bottom-left-radius",
+          "border-bottom-right-radius",
+          "outline",
+          "outline-width",
+          "outline-style",
+          "outline-color",
+          "outline-offset",
+          "padding",
+          "padding-top",
+          "padding-right",
+          "padding-bottom",
+          "padding-left",
+          "margin",
+          "margin-top",
+          "margin-right",
+          "margin-bottom",
+          "margin-left",
+          "display",
+          "flex-direction",
+          "flex-wrap",
+          "flex-grow",
+          "flex-shrink",
+          "order",
+          "align-items",
+          "align-content",
+          "align-self",
+          "justify-content",
+          "justify-items",
+          "gap",
+          "row-gap",
+          "column-gap",
+          "grid-template-columns",
+          "grid-template-rows",
+          "font-family",
+          "font-size",
+          "font-weight",
+          "font-style",
+          "font-variant",
+          "color",
+          "letter-spacing",
+          "line-height",
+          "text-align",
+          "text-decoration",
+          "text-transform",
+          "text-indent",
+          "text-shadow",
+          "white-space",
+          "word-break",
+          "overflow-wrap",
+          "opacity",
+          "box-shadow",
+          "overflow",
+          "overflow-x",
+          "overflow-y",
+          "box-sizing",
+          "aspect-ratio",
+          "mix-blend-mode",
+          "filter",
+          "backdrop-filter",
+          "clip-path",
+          "isolation"
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200,
+        "pattern": "^[^;{}<>\\\\\\n\\r]*$",
+        "description": "CSS 值；不含 ; { } < > 反斜杠与换行；不能含 url( / expression( / javascript: / @import"
+      }
+    },
+    "ClassName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "小写字母/数字/连字符，首字符非连字符，≤32 字符"
+    },
+    "LightColors": {
+      "type": "object",
+      "description": "明亮主题的颜色覆盖（只写要改的键，缺省沿用 colors）",
+      "additionalProperties": false,
+      "properties": {
+        "bg": {
+          "$ref": "#/$defs/Color"
+        },
+        "fg": {
+          "$ref": "#/$defs/Color"
+        },
+        "accent": {
+          "$ref": "#/$defs/Color"
+        },
+        "muted": {
+          "$ref": "#/$defs/Color"
+        },
+        "vars": {
+          "type": "object",
+          "default": {},
+          "description": "明亮主题下额外主题变量的覆盖（只写要改的键）",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "SlideAutoplay": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "按页覆盖自动播放配置（键是 slide id）",
+      "properties": {
+        "focus": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          ],
+          "description": "true=所有步骤组轮流聚焦；数组=指定步号"
+        },
+        "order": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "步号出场顺序（如 [2,1,3]）"
+        },
+        "durations": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 60
+          },
+          "description": "与出场顺序一一对应的停留秒数"
+        }
+      }
+    },
+    "Action": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "const": "focus"
+            }
+          },
+          "description": "点击聚焦自己（同页互斥；再点取消）"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "slide"
+          ],
+          "properties": {
+            "type": {
+              "const": "goto"
+            },
+            "slide": {
+              "type": "string",
+              "description": "目标 slide id"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "target"
+          ],
+          "properties": {
+            "type": {
+              "const": "toggle"
+            },
+            "target": {
+              "type": "string",
+              "description": "目标元素 id"
+            }
+          }
+        }
+      ]
+    },
+    "Foldable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "被折叠的元素 id 列表"
+        },
+        "expanded": {
+          "type": "boolean",
+          "default": false
+        },
+        "more": {
+          "type": "string",
+          "default": "展开更多 ▼"
+        },
+        "less": {
+          "type": "string",
+          "default": "收起 ▲"
+        }
+      }
+    },
+    "States": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hover": {
+          "type": "object",
+          "description": "CSS 声明表（与 Element.style 同一 whitelist，另允许 transform/translate/scale/rotate）",
+          "propertyNames": {
+            "enum": [
+              "background",
+              "background-color",
+              "background-image",
+              "background-size",
+              "background-position",
+              "background-repeat",
+              "background-clip",
+              "background-blend-mode",
+              "border",
+              "border-width",
+              "border-style",
+              "border-color",
+              "border-radius",
+              "border-top",
+              "border-right",
+              "border-bottom",
+              "border-left",
+              "border-top-left-radius",
+              "border-top-right-radius",
+              "border-bottom-left-radius",
+              "border-bottom-right-radius",
+              "outline",
+              "outline-width",
+              "outline-style",
+              "outline-color",
+              "outline-offset",
+              "padding",
+              "padding-top",
+              "padding-right",
+              "padding-bottom",
+              "padding-left",
+              "margin",
+              "margin-top",
+              "margin-right",
+              "margin-bottom",
+              "margin-left",
+              "display",
+              "flex-direction",
+              "flex-wrap",
+              "flex-grow",
+              "flex-shrink",
+              "order",
+              "align-items",
+              "align-content",
+              "align-self",
+              "justify-content",
+              "justify-items",
+              "gap",
+              "row-gap",
+              "column-gap",
+              "grid-template-columns",
+              "grid-template-rows",
+              "font-family",
+              "font-size",
+              "font-weight",
+              "font-style",
+              "font-variant",
+              "color",
+              "letter-spacing",
+              "line-height",
+              "text-align",
+              "text-decoration",
+              "text-transform",
+              "text-indent",
+              "text-shadow",
+              "white-space",
+              "word-break",
+              "overflow-wrap",
+              "opacity",
+              "box-shadow",
+              "overflow",
+              "overflow-x",
+              "overflow-y",
+              "box-sizing",
+              "aspect-ratio",
+              "mix-blend-mode",
+              "filter",
+              "backdrop-filter",
+              "clip-path",
+              "isolation",
+              "transform",
+              "translate",
+              "scale",
+              "rotate"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "active": {
+          "type": "object",
+          "description": "CSS 声明表（与 Element.style 同一 whitelist，另允许 transform/translate/scale/rotate）",
+          "propertyNames": {
+            "enum": [
+              "background",
+              "background-color",
+              "background-image",
+              "background-size",
+              "background-position",
+              "background-repeat",
+              "background-clip",
+              "background-blend-mode",
+              "border",
+              "border-width",
+              "border-style",
+              "border-color",
+              "border-radius",
+              "border-top",
+              "border-right",
+              "border-bottom",
+              "border-left",
+              "border-top-left-radius",
+              "border-top-right-radius",
+              "border-bottom-left-radius",
+              "border-bottom-right-radius",
+              "outline",
+              "outline-width",
+              "outline-style",
+              "outline-color",
+              "outline-offset",
+              "padding",
+              "padding-top",
+              "padding-right",
+              "padding-bottom",
+              "padding-left",
+              "margin",
+              "margin-top",
+              "margin-right",
+              "margin-bottom",
+              "margin-left",
+              "display",
+              "flex-direction",
+              "flex-wrap",
+              "flex-grow",
+              "flex-shrink",
+              "order",
+              "align-items",
+              "align-content",
+              "align-self",
+              "justify-content",
+              "justify-items",
+              "gap",
+              "row-gap",
+              "column-gap",
+              "grid-template-columns",
+              "grid-template-rows",
+              "font-family",
+              "font-size",
+              "font-weight",
+              "font-style",
+              "font-variant",
+              "color",
+              "letter-spacing",
+              "line-height",
+              "text-align",
+              "text-decoration",
+              "text-transform",
+              "text-indent",
+              "text-shadow",
+              "white-space",
+              "word-break",
+              "overflow-wrap",
+              "opacity",
+              "box-shadow",
+              "overflow",
+              "overflow-x",
+              "overflow-y",
+              "box-sizing",
+              "aspect-ratio",
+              "mix-blend-mode",
+              "filter",
+              "backdrop-filter",
+              "clip-path",
+              "isolation",
+              "transform",
+              "translate",
+              "scale",
+              "rotate"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      }
+    },
+    "StateTransition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "duration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3000,
+          "default": 200
+        },
+        "easing": {
+          "type": "string",
+          "default": "ease"
+        },
+        "properties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "留空则取 hover/active 里出现过的键"
+        }
+      }
+    },
+    "TableProps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "description": "表格元素：首行可作表头；单元格纯文本；列数需一致",
+      "properties": {
+        "type": {
+          "const": "table"
+        },
+        "header": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "表头（空数组表示无表头）"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "数据行"
+        },
+        "size": {
+          "type": "number",
+          "minimum": 8,
+          "maximum": 40,
+          "default": 15,
+          "description": "字号 px"
+        },
+        "stripe": {
+          "type": "boolean",
+          "default": false,
+          "description": "偶数行斑马纹"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 1) 快检：Rust 单测（不依赖 Chrome / GUI）
+  unit:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: beta
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-demo -> target
+
+      - name: cargo test
+        working-directory: gpui-demo
+        # 用不含 gpui 的 hppt-export bin 跑同一批 model 单测，几秒完成
+        run: cargo test --bin hppt-export
+
+  # 2) 回归基准：重建基准 deck → 重新导出 → 6 组对比（参考样例 / 步骤 / 自动播放 / 主题 / 交互 / 逐页还原）
+  bench:
+    runs-on: macos-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: beta
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-demo -> target
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 python 依赖（Pillow 用于逐页像素对比，lxml 用于抽参考样例）
+        run: python3 -m pip install --upgrade pip pillow lxml
+
+      - name: 回归基准
+        env:
+          CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        run: python3 bench/run_all.py
+
+      - name: 上传报告与并排对照图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-reports
+          path: |
+            bench/report*.md
+            bench/pages/*-side.png
+          if-no-files-found: warn

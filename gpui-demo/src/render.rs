@@ -1,0 +1,1995 @@
+//! JSON → HTML 渲染：预览、导出共用同一个渲染器和同一份 CSS，
+//! 这样「所见即所得」由构造保证（A4 验证：导出与预览 0 像素差）。
+
+use crate::model::{Deck, Element, Props, Slide};
+
+// ───────────────────────────── 工具 ─────────────────────────────
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn n(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+// ───────────────────────────── CSS ─────────────────────────────
+
+/// 主题变量：换主题只改这几个值
+/// 预览壳运行时替换 `<style id="theme-css">` 用（与导出件同一份）
+pub fn theme_css_for_preview(deck: &Deck) -> String {
+    theme_css(deck)
+}
+
+fn theme_css(deck: &Deck) -> String {
+    format!(
+        ":root{{\n  --bg:{bg};--fg:{fg};--accent:{accent};--muted:{muted};\n  --font-heading:{fh};\n  --font-body:{fb};\n  --w:{w}px;--h:{h}px;\n}}\n",
+        bg = deck.theme.colors.bg,
+        fg = deck.theme.colors.fg,
+        accent = deck.theme.colors.accent,
+        muted = deck.theme.colors.muted,
+        fh = deck.theme.fonts.heading,
+        fb = deck.theme.fonts.body,
+        w = n(deck.meta.w),
+        h = n(deck.meta.h),
+    ) + &vars_css(deck)
+        + &palette_fallback_css(deck)
+        + &light_css(deck)
+        + &light_palette_fallback_css(deck)
+        + &schemes_css(deck)
+}
+
+/// 各「外观方案」的变量覆盖：`html[data-theme="<id>"]{--bg:…;--card:…}`
+/// 只写方案里给出来的键 —— 没写的自动继承 `:root`（基准主题）。
+fn schemes_css(deck: &Deck) -> String {
+    let mut out = String::new();
+    for (id, _label, _deletable) in deck.scheme_list() {
+        if id == "dark" || id == "light" {
+            continue; // 这两个由 theme/theme.light 负责
+        }
+        let Some(sch) = deck.scheme(&id) else { continue };
+        let mut d = String::new();
+        for (var, value) in [
+            ("--bg", &sch.colors.bg),
+            ("--fg", &sch.colors.fg),
+            ("--accent", &sch.colors.accent),
+            ("--muted", &sch.colors.muted),
+        ] {
+            if let Some(v) = value {
+                d.push_str(&format!("{var}:{v};"));
+            }
+        }
+        if let Some(f) = &sch.fonts.heading {
+            d.push_str(&format!("--font-heading:{f};"));
+        }
+        if let Some(f) = &sch.fonts.body {
+            d.push_str(&format!("--font-body:{f};"));
+        }
+        for (k, v) in &sch.vars {
+            d.push_str(&format!("--{k}:{v};"));
+        }
+        if !d.is_empty() {
+            out.push_str(&format!("html[data-theme=\"{id}\"]{{{d}}}\n"));
+        }
+    }
+    out
+}
+
+/// 方案的「命名样式覆盖」规则（每页内联，跟在 `.c-*` 之后）：
+/// `html[data-theme="<id>"] .c-<class>{…}` —— 特异度更高，压过基准的 `.c-<class>`。
+/// 渐变文字类（`background-clip:text`）的绘制属性挂在 `.tx > span` 上，所以两个选择器都发。
+fn scheme_style_rules(deck: &Deck) -> String {
+    let mut out = String::new();
+    for (id, _label, _deletable) in deck.scheme_list() {
+        let Some(sch) = deck.scheme(&id) else { continue };
+        for (class, decls) in &sch.styles {
+            if decls.is_empty() {
+                continue;
+            }
+            let body: String = decls.iter().map(|(k, v)| format!("{k}:{v};")).collect();
+            out.push_str(&format!("html[data-theme=\"{id}\"] .c-{class}{{{body}}}"));
+            if let Some(base) = deck.styles.get(class) {
+                if is_text_gradient(base) {
+                    out.push_str(&format!(
+                        "html[data-theme=\"{id}\"] .c-{class} > .tx > span{{{body}}}"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 装饰性色板（chrome / 卡片 / 高亮用）的兜底：
+/// 只有 deck 没定义这些键时才补，值取参考样例的深色色板。
+/// 好处：最小 deck（只填 bg/fg/accent/muted）也有像样的卡片与 chrome 颜色；
+/// 定义了自己的 `--card` 等的 deck 不受影响（同名变量后写者赢）。
+const PALETTE_DARK: &[(&str, &str)] = &[
+    ("card", "rgba(15, 25, 48, .72)"),
+    ("line", "rgba(148, 163, 184, .16)"),
+    ("hl-bg", "rgba(34, 211, 238, .10)"),
+    ("hl-line", "rgba(34, 211, 238, .38)"),
+    ("scrim", "rgba(3, 6, 12, .82)"),
+    ("violet", "#a78bfa"),
+];
+
+const PALETTE_LIGHT: &[(&str, &str)] = &[
+    ("card", "rgba(255, 255, 255, .88)"),
+    ("line", "rgba(15, 23, 42, .12)"),
+    ("hl-bg", "rgba(14, 116, 144, .08)"),
+    ("hl-line", "rgba(14, 116, 144, .35)"),
+    ("scrim", "rgba(226, 232, 240, .90)"),
+    ("violet", "#6d28d9"),
+];
+
+fn palette_decl(deck: &Deck, palette: &[(&str, &str)], light: bool) -> String {
+    let mut decl = String::new();
+    for (k, v) in palette {
+        let defined = deck.theme.vars.contains_key(*k)
+            || (light && deck.theme.light.vars.contains_key(*k));
+        if !defined {
+            decl.push_str(&format!("--{k}:{v};"));
+        }
+    }
+    decl
+}
+
+fn palette_fallback_css(deck: &Deck) -> String {
+    let d = palette_decl(deck, PALETTE_DARK, false);
+    if d.is_empty() {
+        String::new()
+    } else {
+        format!(":root{{{d}}}\n")
+    }
+}
+
+fn light_palette_fallback_css(deck: &Deck) -> String {
+    // 只有 deck 提供浅色主题时才补（否则浅色主题根本不会启用）
+    if deck.theme.light.bg.is_none() {
+        return String::new();
+    }
+    let d = palette_decl(deck, PALETTE_LIGHT, true);
+    if d.is_empty() {
+        String::new()
+    } else {
+        format!("html[data-theme=\"light\"]{{{d}}}\n")
+    }
+}
+
+/// 额外主题变量：`--name:value;`（放进 :root，和内置 4 色一起）
+fn vars_css(deck: &Deck) -> String {
+    if deck.theme.vars.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(":root{");
+    for (k, v) in &deck.theme.vars {
+        s.push_str(&format!("--{}:{};", k, v));
+    }
+    s.push_str("}\n");
+    s
+}
+
+/// 明亮主题覆盖块（只输出写了的键）
+fn light_css(deck: &Deck) -> String {
+    let l = &deck.theme.light;
+    let mut decl = String::new();
+    for (var, value) in [
+        ("--bg", &l.bg),
+        ("--fg", &l.fg),
+        ("--accent", &l.accent),
+        ("--muted", &l.muted),
+    ] {
+        if let Some(v) = value {
+            decl.push_str(&format!("{var}:{v};"));
+        }
+    }
+    for (k, v) in &l.vars {
+        decl.push_str(&format!("--{}:{};", k, v));
+    }
+    if decl.is_empty() {
+        return String::new();
+    }
+    format!("html[data-theme=\"light\"]{{{decl}}}\n")
+}
+
+/// 幻灯片本身的基础样式（预览与导出完全共用）
+const BASE_CSS: &str = r#"*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+.stage{position:relative;width:var(--w);height:var(--h);overflow:hidden;background:var(--bg);color:var(--fg);font-family:var(--font-body);}
+.el{position:absolute;}
+/* 文本块在框内垂直居中：框高通常按多行/内边距给足，行高只有 1.2，
+   不居中时文字会贴在框顶（pill/tag 看起来上偏）。 */
+.el-text{white-space:pre-wrap;line-height:1.2;display:flex;flex-direction:column;justify-content:center;}
+.el-table table{width:100%;border-collapse:collapse;font:inherit;}
+.el-table th,.el-table td{text-align:left;padding:10px 14px;border-bottom:1px solid rgba(148,163,184,.2);}
+.el-table th{color:var(--accent);font-weight:700;font-size:.92em;letter-spacing:.02em;}
+.el-table thead tr{background:var(--hl-bg,rgba(148,163,184,.10));}
+.el-table tbody tr.odd{background:rgba(148,163,184,.06);}
+.el-table tbody tr:last-child td{border-bottom:0;}
+"#;
+
+const PREVIEW_CSS: &str = r#"html,body{height:100%;overflow:hidden;background:var(--bg,#0b1220);}
+#fit{position:absolute;left:0;top:0;transform-origin:0 0;}
+"#;
+
+// ───────────────────────────── 元素 / 幻灯片 ─────────────────────────────
+
+/// 防止 CSS 里出现 `</style>` 提前结束标签
+fn safe_css(css: &str) -> String {
+    css.replace("</style", "<\\/style")
+}
+
+/// 把元素 id 变成合法的 CSS 类名（`s1-e1` → `s1-e1`）
+fn css_class(id: &str) -> String {
+    id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect()
+}
+
+/// 表格 HTML：`header` 非空则作 `<thead>`，`stripe` 给偶数行加 class
+fn table_html(header: &[String], rows: &[Vec<String>], stripe: bool) -> String {
+    let mut h = String::from("<table>");
+    if !header.is_empty() {
+        h.push_str("<thead><tr>");
+        for c in header {
+            h.push_str(&format!("<th>{}</th>", esc(c)));
+        }
+        h.push_str("</tr></thead>");
+    }
+    h.push_str("<tbody>");
+    for (i, row) in rows.iter().enumerate() {
+        h.push_str(if stripe && i % 2 == 1 {
+            "<tr class=\"odd\">"
+        } else {
+            "<tr>"
+        });
+        for c in row {
+            h.push_str(&format!("<td>{}</td>", esc(c)));
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</tbody></table>");
+    h
+}
+
+/// 元素的「props 规则」：几何（frame）+ 类型化属性
+fn props_decls(el: &Element) -> String {
+    let f = &el.frame;
+    let mut decl = format!(
+        "left:{}px;top:{}px;width:{}px;height:{}px;",
+        n(f.x),
+        n(f.y),
+        n(f.w),
+        n(f.h)
+    );
+    if f.rot != 0.0 {
+        decl.push_str(&format!("transform:rotate({}deg);", n(f.rot)));
+    }
+    match &el.props {
+        Props::Text {
+            size,
+            weight,
+            color,
+            align,
+            ..
+        } => decl.push_str(&format!(
+            "font-size:{}px;font-weight:{};color:{};text-align:{};",
+            n(*size),
+            weight,
+            color,
+            align
+        )),
+        Props::Shape { fill, radius } => decl.push_str(&format!(
+            "background:{};border-radius:{}px;",
+            fill,
+            n(*radius)
+        )),
+        Props::Table { size, .. } => decl.push_str(&format!("font-size:{}px;", n(*size))),
+    }
+    decl
+}
+
+/// 元素的「元素级 CSS 规则」（Element.style）
+fn style_decls(el: &Element) -> String {
+    el.style
+        .iter()
+        .map(|(k, v)| format!("{k}:{v};"))
+        .collect::<String>()
+}
+
+/// 命名样式（class）规则：`.c-card{…}`
+fn class_decls(map: &crate::model::StyleMap) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}:{v};"))
+        .collect::<String>()
+}
+
+/// 这个样式类是不是「渐变文字」（`background-clip:text`）？
+fn is_text_gradient(map: &crate::model::StyleMap) -> bool {
+    map.iter().any(|(k, v)| {
+        let k = k.trim().to_ascii_lowercase();
+        (k == "background-clip" || k == "-webkit-background-clip")
+            && v.trim().eq_ignore_ascii_case("text")
+    })
+}
+
+/// 渐变文字类的规则：`background/background-clip/color` 下沉到内层 `> span`
+/// （这样渐变盒宽 = 文字宽，尾段颜色不会被铺到元素框右侧的空白里），
+/// 并补齐 Safari 需要的 `-webkit-background-clip` / `-webkit-text-fill-color`。
+/// 返回 (元素本身规则, span 规则)。
+fn gradient_class_decls(map: &crate::model::StyleMap) -> (String, String) {
+    let paint = |k: &str| {
+        let k = k.trim().to_ascii_lowercase();
+        matches!(
+            k.as_str(),
+            "background"
+                | "background-clip"
+                | "-webkit-background-clip"
+                | "color"
+                | "-webkit-text-fill-color"
+        )
+    };
+    let mut own = String::new();
+    let mut span = String::new();
+    for (k, v) in map {
+        if paint(k) {
+            span.push_str(&format!("{k}:{v};"));
+        } else {
+            own.push_str(&format!("{k}:{v};"));
+        }
+    }
+    // `-webkit-background-clip` 由 webkit_prefix_css 统一补（这里不重复写）；
+    // `-webkit-text-fill-color` 只有 webkit 形式，必须手写。
+    let low = span.to_ascii_lowercase();
+    if !low.contains("-webkit-text-fill-color:") {
+        span.push_str("-webkit-text-fill-color:transparent;");
+    }
+    (own, span)
+}
+
+fn element_div(el: &Element, fold_by: Option<(&str, bool)>) -> String {
+    let cls = css_class(&el.id);
+    let (kind_class, kind_name, body) = match &el.props {
+        // 文字内容包一层 <span>：`background-clip:text` 的渐变要画在**文字宽度**的盒子上，
+        // 否则渐变按元素框（1162px）铺开，尾段颜色落在文字之外（violet 看不见）
+        // 两层 <span>：`.el-text` 是 flex 容器（垂直居中），直接子元素会被**块化**成整宽，
+        // 于是 `.tx` 承担 flex item，内层 span 保持 inline → 宽度 = 文字宽度，
+        // 渐变文字（background-clip:text）的尾段颜色才不会落到元素框右侧的空白里
+        Props::Text { text, .. } => (
+            "el-text",
+            "text",
+            format!("<span class=\"tx\"><span>{}</span></span>", esc(text)),
+        ),
+        Props::Shape { .. } => ("el-shape", "shape", String::new()),
+        Props::Table {
+            header,
+            rows,
+            stripe,
+            ..
+        } => ("el-table", "table", table_html(header, rows, *stripe)),
+    };
+    let classes = el
+        .classes
+        .iter()
+        .map(|c| format!(" c-{c}"))
+        .collect::<String>();
+    let mut extra = String::new();
+    if el.step > 0 {
+        extra.push_str(&format!(" data-step=\"{}\"", el.step));
+    }
+    if el.focusable {
+        extra.push_str(" data-focusable=\"1\"");
+    }
+    let eff = el.step_effect.trim();
+    if !eff.is_empty() {
+        extra.push_str(&format!(" data-step-effect=\"{}\"", esc(eff)));
+    }
+    if !el.focus_group.trim().is_empty() {
+        extra.push_str(&format!(" data-group=\"{}\"", esc(el.focus_group.trim())));
+    }
+    if let Some(act) = &el.action {
+        match act {
+            crate::model::Action::Focus => extra.push_str(" data-action=\"focus\""),
+            crate::model::Action::Goto { slide } => extra.push_str(&format!(
+                " data-action=\"goto\" data-goto=\"{}\"",
+                esc(slide)
+            )),
+            crate::model::Action::Toggle { target } => extra.push_str(&format!(
+                " data-action=\"toggle\" data-target=\"{}\"",
+                esc(target)
+            )),
+        }
+    }
+    if let Some(f) = &el.foldable {
+        extra.push_str(&format!(
+            " data-fold=\"{}\", data-fold-open=\"{}\", data-more=\"{}\", data-less=\"{}\"",
+            esc(&f.targets.join(",")),
+            if f.expanded { "1" } else { "0" },
+            esc(&f.more),
+            esc(&f.less)
+        ));
+    }
+    let mut fold_attr = String::new();
+    if let Some((tid, hidden)) = fold_by {
+        fold_attr.push_str(&format!(
+            " data-fold-by=\"{}\"{}",
+            esc(tid),
+            if hidden { " data-fold-hidden=\"1\"" } else { "" }
+        ));
+    }
+    let hidden_class = match fold_by {
+        Some((_, true)) => "fold-hidden ",
+        _ => "",
+    };
+    format!(
+        "<div class=\"el {hidden_class}{kind_class} e-{cls}{classes}\" data-id=\"{id}\" data-type=\"{kind_name}\"{fold_attr}{extra}>{body}</div>\n",
+        id = esc(&el.id),
+    )
+}
+
+/// 一页的规范 HTML。
+///
+/// 规则顺序（决定权重，都是单个类选择器 = 同等特异度，后写者赢）：
+///   1. `.e-{id}`  props 规则（frame + 类型化属性）
+///   2. `.c-{name}` 命名的样式类（`deck.styles`，字典序）
+///   3. `.e-{id}`  元素级 `style` 规则
+/// 也就是：**props < 类 < 元素 style**；随便写的用户 CSS（`#user-css`）排最后，能压过全部。
+pub fn slide_html(deck: &Deck, slide: &Slide) -> String {
+    let mut rules = String::new();
+    for el in &slide.elements {
+        rules.push_str(&format!(".e-{}{{{}}}", css_class(&el.id), props_decls(el)));
+    }
+    for (name, map) in &deck.styles {
+        if map.is_empty() {
+            continue;
+        }
+        if is_text_gradient(map) {
+            let (own, span) = gradient_class_decls(map);
+            if !own.is_empty() {
+                rules.push_str(&format!(".c-{name}{{{own}}}"));
+            }
+            rules.push_str(&format!(".c-{name} > .tx > span{{{span}}}"));
+        } else {
+            rules.push_str(&format!(".c-{name}{{{}}}", class_decls(map)));
+        }
+    }
+    for el in &slide.elements {
+        let mut d = style_decls(el);
+        // 交互态过渡（S5）
+        if let Some(st) = &el.states {
+            if let Some(t) = &el.transition {
+                let mut props: Vec<String> = t.properties.clone();
+                if props.is_empty() {
+                    let mut keys: Vec<&String> = st.hover.keys().chain(st.active.keys()).collect();
+                    keys.sort();
+                    keys.dedup();
+                    props = keys.into_iter().cloned().collect();
+                }
+                if !props.is_empty() {
+                    let list = props
+                        .iter()
+                        .map(|p| format!("{p} {}ms {}", t.duration, t.easing))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    d.push_str(&format!("transition:{list};"));
+                }
+            }
+        }
+        if !d.is_empty() {
+            rules.push_str(&format!(".e-{}{{{d}}}", css_class(&el.id)));
+        }
+        // :hover / :active
+        if let Some(st) = &el.states {
+            let cls = css_class(&el.id);
+            if !st.hover.is_empty() {
+                let d: String = st
+                    .hover
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v};"))
+                    .collect();
+                rules.push_str(&format!(".e-{cls}:hover{{{d}}}"));
+            }
+            if !st.active.is_empty() {
+                let d: String = st
+                    .active
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{v};"))
+                    .collect();
+                rules.push_str(&format!(".e-{cls}.active{{{d}}}"));
+            }
+        }
+    }
+
+    // 方案样式覆盖放最后（`html[data-theme=…] .c-x` 特异度更高，顺序只是可读性）
+    rules.push_str(&scheme_style_rules(deck));
+    let rules = webkit_prefix_css(&rules);
+    let mut out = format!(
+        "<section class=\"stage slide\" data-slide-id=\"{}\" data-layout=\"{}\" data-type=\"{}\" data-title=\"{}\">\n<style>{rules}</style>\n",
+        esc(&slide.id),
+        esc(&slide.layout),
+        esc(slide.eff_type()),
+        esc(&slide.eff_name())
+    );
+    // 步骤模式 / 聚光灯（放在 data-* 上，导出壳 JS 读）
+    let mode = slide.step_mode.trim();
+    if !mode.is_empty() && mode != "none" {
+        let insert = format!(" data-step-mode=\"{mode}\"");
+        out = out.replacen(">", &format!("{insert}>"), 1);
+    }
+    if slide.spotlight {
+        out = out.replacen(">", " data-spotlight=\"1\">", 1);
+    }
+    // 折叠：找出每个元素被哪个 foldable 指着，以及初始是否收起
+    let fold_of = |id: &str| -> Option<(&str, bool)> {
+        slide.elements.iter().find_map(|t| {
+            t.foldable.as_ref().and_then(|f| {
+                if f.targets.iter().any(|x| x == id) {
+                    Some((t.id.as_str(), !f.expanded))
+                } else {
+                    None
+                }
+            })
+        })
+    };
+
+    for el in &slide.elements {
+        out.push_str(&element_div(el, fold_of(&el.id)));
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+// ─────────────────────────── CSS 兼容性：-webkit- 前缀 ───────────────────────────
+
+/// 需要 `-webkit-` 前缀的属性（现代 Safari 仍需要 + 老版本 WebKit 才认的那批）。
+/// 已有 webkit 专有属性（`-webkit-text-fill-color` / `-webkit-line-clamp` 等）本来就只有 webkit 形式，不含在内。
+/// flex 家族故意不做：2009 版 `-webkit-box-flex` 语义不同，现代 Safari 已支持无前缀写法。
+const WEBKIT_PREFIXED: &[&str] = &[
+    // 变换 / 过渡 / 动画
+    "transform",
+    "transform-origin",
+    "transform-style",
+    "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-timing-function",
+    "animation-delay",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "backface-visibility",
+    "perspective",
+    "perspective-origin",
+    // 毛玻璃 / 滤镜 / 裁剪
+    "backdrop-filter",
+    "filter",
+    "clip-path",
+    "mask",
+    "mask-image",
+    "mask-size",
+    "mask-repeat",
+    "mask-position",
+    "mask-clip",
+    "mask-origin",
+    "mask-composite",
+    "mask-mode",
+    // 文字与背景
+    "background-clip",
+    "background-size",
+    "background-origin",
+    "line-clamp",
+    "text-size-adjust",
+    // 交互 / 形状
+    "user-select",
+    "appearance",
+    "box-sizing",
+    "box-shadow",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+];
+
+/// 把一段 CSS 里的上述属性都复制一份 `-webkit-` 版本（原声明保留在后，标准写法永远生效）。
+///
+/// 只处理**声明块**（`{…}` 里最内层的那层），注释、选择器、@规则、自定义属性 `--x` 原样保留；
+/// 声明按 `;` 切分时会跳过引号与括号里的分号（`content:"a;b"` / `url(a;b)` 不会被切坏）。
+pub fn webkit_prefix_css(css: &str) -> String {
+    if css.is_empty() || !css.contains('{') {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len() + css.len() / 8);
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open + 1]);
+        rest = &rest[open + 1..];
+        // 找配对的 `}`（考虑嵌套）
+        let mut depth = 1usize;
+        let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &rest[..end];
+        if inner.contains('{') {
+            out.push_str(&webkit_prefix_css(inner)); // @media / @keyframes 等，递归进去
+        } else {
+            out.push_str(&webkit_prefix_decls(inner));
+        }
+        out.push('}');
+        if end >= rest.len() {
+            rest = "";
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 给一个声明块的内容加前缀（`;` 分隔，注意引号/括号内的 `;` 不算分隔符）
+fn webkit_prefix_decls(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len() + 32);
+    // 本块里已经写过的 `-webkit-xxx`（避免重复；也让函数幂等：跑两遍结果一样）
+    let mut emitted: Vec<String> = Vec::new();
+    let pieces: Vec<String> = split_decls(inner)
+        .iter()
+        .map(|p| p.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    for decl in &pieces {
+        if let Some(colon) = decl.find(':') {
+            let prop = decl[..colon].trim().to_ascii_lowercase();
+            if prop.starts_with("-webkit-") {
+                emitted.push(decl.to_ascii_lowercase());
+            }
+        }
+    }
+    for decl in &pieces {
+        if let Some(colon) = decl.find(':') {
+            let prop = decl[..colon].trim().to_ascii_lowercase();
+            if !prop.starts_with("-webkit-") && WEBKIT_PREFIXED.contains(&prop.as_str()) {
+                let candidate = format!("-webkit-{}", decl.to_ascii_lowercase());
+                if !emitted.iter().any(|e| e == &candidate) {
+                    out.push_str("-webkit-");
+                    out.push_str(decl);
+                    out.push(';');
+                }
+            }
+        }
+        out.push_str(decl);
+        out.push(';');
+    }
+    out
+}
+
+/// 按顶层 `;` 切声明（跳过引号 / 括号内的 `;`）
+fn split_decls(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut paren = 0i32;
+    for (i, ch) in inner.char_indices() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"') | (None, '\'') => quote = Some(ch),
+            (None, '(') => paren += 1,
+            (None, ')') => paren -= 1,
+            (None, ';') if paren <= 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        out.push(&inner[start..]);
+    }
+    out
+}
+
+fn head(
+    deck: &Deck,
+    title: &str,
+    extra_css: &str,
+    boot_script: Option<&str>,
+    mode: &str,
+) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"zh-CN\" data-theme=\"{mode}\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n<style id=\"theme-css\">\n{css}</style>\n<style>\n{base}{extra}</style>\n{boot}</head>\n<body>\n",
+        title = esc(title),
+        mode = esc(mode.trim()),
+        css = webkit_prefix_css(&theme_css(deck)),
+        base = webkit_prefix_css(BASE_CSS),
+        extra = webkit_prefix_css(extra_css),
+        boot = boot_script.unwrap_or(""),
+    )
+}
+
+/// 首屏防闪：在 head 里先把 data-theme 定好（早于首次绘制）
+///
+/// `mode` 是最终生效的方案 id；`remember` 为 false 时不读 localStorage
+/// （IDE 里「正在查看」的方案不能被上次导出/放映记住的选择顶掉）。
+fn theme_boot_script(mode: &str, remember: bool) -> String {
+    format!(
+        "<script>try{{var m=\"{}\",r={};var s=r?localStorage.getItem('hppt-theme'):null;\
+document.documentElement.dataset.theme=(s||m);}}catch(e){{}}</script>\n",
+        esc(mode.trim()),
+        remember,
+    )
+}
+
+// ───────────────────────────── 预览壳（页内编辑层） ─────────────────────────────
+
+/// 预览面板的编辑层样式：选中框 + 把手 + 错误提示 toast
+const EDIT_CSS: &str = r#"
+.el{cursor:pointer;}
+.sel-overlay{position:absolute;border:1.5px solid #f472b6;box-sizing:border-box;pointer-events:none;}
+.sel-overlay .h{position:absolute;width:9px;height:9px;background:#fff;border:1.5px solid #f472b6;
+  border-radius:2px;box-sizing:border-box;pointer-events:auto;}
+.sel-overlay .h-nw{cursor:nwse-resize}.sel-overlay .h-se{cursor:nwse-resize}
+.sel-overlay .h-ne{cursor:nesw-resize}.sel-overlay .h-sw{cursor:nesw-resize}
+.sel-overlay .h-n,.sel-overlay .h-s{cursor:ns-resize}
+.sel-overlay .h-e,.sel-overlay .h-w{cursor:ew-resize}
+.guide-layer{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;z-index:5;}
+.guide-layer .g-v{position:absolute;top:0;bottom:0;width:1px;background:#22d3ee;}
+.guide-layer .g-h{position:absolute;left:0;right:0;height:1px;background:#22d3ee;}
+.guide-layer .g-tag{position:absolute;font:11px/1 ui-monospace,Menlo,monospace;color:#0b1220;
+  background:#22d3ee;padding:2px 4px;border-radius:3px;white-space:nowrap;}
+.sel-overlay .h-nw{left:-5px;top:-5px}
+.sel-overlay .h-n{left:50%;top:-5px;margin-left:-5px}
+.sel-overlay .h-ne{right:-5px;top:-5px}
+.sel-overlay .h-e{right:-5px;top:50%;margin-top:-5px}
+.sel-overlay .h-se{right:-5px;bottom:-5px}
+.sel-overlay .h-s{left:50%;bottom:-5px;margin-left:-5px}
+.sel-overlay .h-sw{left:-5px;bottom:-5px}
+.sel-overlay .h-w{left:-5px;top:50%;margin-top:-5px}
+/* 选中框右上角的小圆点：点一下把当前元素加入 AI 上下文 */
+.sel-overlay .ctx-add{position:absolute;right:-9px;top:-34px;width:24px;height:24px;
+  display:flex;align-items:center;justify-content:center;padding:0;box-sizing:border-box;
+  border-radius:50%;border:1px solid #f472b6;background:#fdf2f8;color:#be185d;
+  font:10px/1 ui-monospace,Menlo,monospace;letter-spacing:-.2px;cursor:pointer;
+  pointer-events:auto;box-shadow:0 1px 3px rgba(0,0,0,.28);}
+.sel-overlay .ctx-add:hover{background:#f472b6;color:#fff;}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#111827;color:#e5e7eb;
+  font:12px/1.6 ui-monospace,Menlo,monospace;padding:8px 14px;border-radius:8px;opacity:0;
+  transition:opacity .15s;max-width:84%;white-space:pre-wrap;pointer-events:none;z-index:10;}
+#toast.show{opacity:1}
+#toast.err{color:#fca5a5;box-shadow:0 0 0 1px #7f1d1d inset}
+"#;
+
+/// 页内编辑层：Rust 通过 `window.__ide.*` 驱动。
+/// 占位符 `__W__` / `__H__` 由 Rust 替换为画布尺寸。
+const IDE_JS: &str = r#"
+window.__ide = (function () {
+  var W = __W__, H = __H__;
+  var host = document.getElementById('stage-host');
+  var userCss = document.getElementById('user-css');
+  var toastEl = document.getElementById('toast');
+  var fitEl = document.getElementById('fit');
+  var selected = null;
+  var persisted = '';
+  var scale = 1;
+  var toastTimer = 0;
+  var drag = null;
+
+  function post(obj) {
+    try { window.ipc.postMessage(JSON.stringify(obj)); } catch (e) {}
+  }
+
+  function toast(msg, isErr) {
+    toastEl.textContent = msg;
+    toastEl.classList.toggle('err', !!isErr);
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2600);
+  }
+
+  var zoomAbs = null;   // null = 适应窗口；否则为绝对缩放（1.0 = 100%）
+  var panX = 0, panY = 0;   // 放大后超出视口的平移量（视口像素）
+
+  // 缩放吸附：1x 屏上把画布放大到非整数倍时，字边会落在分数设备像素上（发虚）。
+  // 策略：1x 屏 + 放大适配（k≥1）时向下吸附到 0.5 的步长（1.0 / 1.5 / 2.0…），
+  // 保证装得下且留边不多；Retina（dpr>1.25）和缩小适配（k<1）保持原样填满。
+  function crispScale(k) {
+    var dpr = window.devicePixelRatio || 1;
+    if (dpr > 1.25 || k < 1) return k;
+    var s = Math.floor(k * 2 + 1e-6) / 2;   // 向下吸附到 0.5 步长
+    // 只在「几乎不缩水」时吸附：画面的实际缩放别低于 fit 的 92%，
+    // 否则宁可保持铺满窗口（自适应优先，模糊换不来那点边距）
+    return s >= 1 && s >= k * 0.92 ? s : k;
+  }
+
+
+  // 放大后能移多远：内容超出视口的部分 / 2（内容比视口小就锁在 0 = 居中）
+  function clampPan() {
+    var sw = W * scale, sh = H * scale;
+    var mx = Math.max(0, (sw - window.innerWidth) / 2);
+    var my = Math.max(0, (sh - window.innerHeight) / 2);
+    panX = Math.min(mx, Math.max(-mx, panX));
+    panY = Math.min(my, Math.max(-my, panY));
+  }
+
+  function fit() {
+    var fitK = Math.min(window.innerWidth / W, window.innerHeight / H);
+    scale = crispScale(zoomAbs == null ? fitK : zoomAbs);
+    clampPan();
+    // 居中偏移取整到设备像素：分数偏移会让合成的图层被双线性重采样 → 文字发虚
+    var dpr = window.devicePixelRatio || 1;
+    var tx = Math.round(((window.innerWidth - W * scale) / 2 + panX) * dpr) / dpr;
+    var ty = Math.round(((window.innerHeight - H * scale) / 2 + panY) * dpr) / dpr;
+    fitEl.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+  }
+
+  // 换画布尺寸（16:9 ↔ 4:3）：改 CSS 变量 --w/--h 并重新适配
+  function setCanvas(w, h) {
+    W = w; H = h;
+    document.documentElement.style.setProperty('--w', w + 'px');
+    document.documentElement.style.setProperty('--h', h + 'px');
+    panX = 0; panY = 0;
+    fit();
+  }
+
+  // 0 / null → 适应窗口；>0 → 绝对缩放（1 = 100%）
+  function setZoom(z) {
+    zoomAbs = (z && z > 0) ? z : null;
+    panX = 0; panY = 0;   // 换缩放先回居中
+    fit();
+  }
+
+  // 把某个元素挪进视野（选中/放大后它可能在外面）
+  // 能放下就把整块挪进来；放不下（比视口还大）就把它居中。
+  function ensureVisible(el) {
+    if (!el) return;
+    if (!stage()) return;
+    var vw = window.innerWidth, vh = window.innerHeight;
+    var sw = W * scale, sh = H * scale;
+    if (sw <= vw && sh <= vh) return;      // 整幅画面都在视口内，不用挪
+    var pad = 40;
+    var ew = el.offsetWidth * scale, eh = el.offsetHeight * scale;
+    // 元素中心在视口里的坐标 = 视口中心 + 平移 + 缩放后的偏移
+    var cx = vw / 2 + panX + (el.offsetLeft + el.offsetWidth / 2 - W / 2) * scale;
+    var cy = vh / 2 + panY + (el.offsetTop + el.offsetHeight / 2 - H / 2) * scale;
+    if (ew + pad * 2 <= vw) {
+      if (cx + ew / 2 > vw - pad) panX -= (cx + ew / 2) - (vw - pad);
+      if (cx - ew / 2 < pad) panX += pad - (cx - ew / 2);
+    } else {
+      panX -= cx;
+    }
+    if (eh + pad * 2 <= vh) {
+      if (cy + eh / 2 > vh - pad) panY -= (cy + eh / 2) - (vh - pad);
+      if (cy - eh / 2 < pad) panY += pad - (cy - eh / 2);
+    } else {
+      panY -= cy;
+    }
+    fit();
+  }
+
+  // 滚轮平移（放大后才有效；夹取会把它锁回居中）
+  window.addEventListener('wheel', function (e) {
+    if (e.ctrlKey || e.metaKey) return;
+    panX -= e.deltaX;
+    panY -= e.deltaY;
+    fit();
+    e.preventDefault();
+  }, { passive: false });
+
+  function stage() { return host.querySelector('.stage'); }
+  function elById(id) {
+    var st = stage();
+    return st ? st.querySelector('[data-id="' + id + '"]') : null;
+  }
+
+  // 全量同步：html 来自 Rust 的 renderer，js 是工程里持久化的脚本
+  // runJs=false 时不重跑持久化脚本（拖拽回写帧时用，避免「脚本改模型 → apply → 再跑脚本」自激循环）
+  function apply(html, js, runJs) {
+    if (typeof js === 'string') persisted = js;
+    host.innerHTML = html;
+    drawSelection();
+    fit();
+    if (runJs !== false) runPersisted();
+  }
+
+  function runPersisted() {
+    if (!persisted || !persisted.trim()) return;
+    try {
+      new Function(persisted).call(window);
+    } catch (e) {
+      toast('工程脚本出错：' + (e && e.message ? e.message : e), true);
+    }
+  }
+
+  function drawSelection() {
+    var st = stage();
+    if (!st) return;
+    var old = st.querySelector('.sel-overlay');
+    if (old) old.remove();
+    if (!selected) return;
+    var el = elById(selected);
+    if (!el) return;
+    var box = document.createElement('div');
+    box.className = 'sel-overlay';
+    box.style.left = el.offsetLeft + 'px';
+    box.style.top = el.offsetTop + 'px';
+    box.style.width = el.offsetWidth + 'px';
+    box.style.height = el.offsetHeight + 'px';
+    ['nw','n','ne','e','se','s','sw','w'].forEach(function (p) {
+      var h = document.createElement('i');
+      h.className = 'h h-' + p;
+      h.setAttribute('data-dir', p);
+      box.appendChild(h);
+    });
+    // 右上角小圆点：加入 AI 上下文（挡住 mousedown，否则会被当成“点空白”取消选中）
+    var ctxBtn = document.createElement('button');
+    ctxBtn.className = 'ctx-add';
+    ctxBtn.type = 'button';
+    ctxBtn.title = '加入 AI 上下文';
+    ctxBtn.textContent = 'AI';
+    ctxBtn.addEventListener('mousedown', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    ctxBtn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      post({ type: 'ctx-add', id: selected });
+      toast('已加入 AI 上下文：' + selected);
+    });
+    box.appendChild(ctxBtn);
+    st.appendChild(box);
+  }
+
+  function select(id, silent) {
+    selected = id;
+    drawSelection();
+    ensureVisible(elById(id));
+    if (!silent) post({ type: 'select', id: id });
+  }
+  function clearSelection() {
+    if (selected === null) return;
+    selected = null;
+    drawSelection();
+    post({ type: 'select', id: null });
+  }
+
+  function setCss(css) {
+    userCss.textContent = css;
+    toast(css.trim() ? '已应用 CSS（' + css.length + ' 字符）' : '已清空 CSS');
+  }
+
+  function runScript(code) {
+    try {
+      var r = new Function(code).call(window);
+      toast('脚本已运行' + (r === undefined ? '' : '，返回 ' + String(r).slice(0, 80)));
+      return true;
+    } catch (e) {
+      toast('脚本出错：' + (e && e.message ? e.message : e), true);
+      return false;
+    }
+  }
+
+  function info() {
+    var st = stage();
+    if (!st) return { slide: null, elements: [] };
+    return {
+      slide: st.getAttribute('data-slide-id'),
+      selected: selected,
+      elements: [].slice.call(st.querySelectorAll('.el')).map(function (el) {
+        return {
+          id: el.getAttribute('data-id'),
+          x: el.offsetLeft, y: el.offsetTop,
+          w: el.offsetWidth, h: el.offsetHeight,
+          text: (el.textContent || '').slice(0, 24),
+        };
+      }),
+    };
+  }
+
+  // ── 吸附参考线 ──
+  var SNAP_PX = 8;          // 屏幕像素阈值，换算成画布单位用 * / scale
+  var SNAP_LABEL = true;    // 参考线旁标注吸附到谁
+
+  // 吸附目标：画布左/中/右、上/中/下 + 其它元素的左中右、上中下
+  function snapTargets(exceptId) {
+    var st = stage();
+    var xs = [{ v: 0, tag: '画布左' }, { v: W / 2, tag: '画布中' }, { v: W, tag: '画布右' }];
+    var ys = [{ v: 0, tag: '画布上' }, { v: H / 2, tag: '画布中' }, { v: H, tag: '画布下' }];
+    if (!st) return { xs: xs, ys: ys };
+    [].slice.call(st.querySelectorAll('.el')).forEach(function (el) {
+      var id = el.getAttribute('data-id');
+      if (id === exceptId) return;
+      var l = el.offsetLeft, t = el.offsetTop, w = el.offsetWidth, h = el.offsetHeight;
+      xs.push({ v: l, tag: id + ' 左' }, { v: l + w / 2, tag: id + ' 中' }, { v: l + w, tag: id + ' 右' });
+      ys.push({ v: t, tag: id + ' 上' }, { v: t + h / 2, tag: id + ' 中' }, { v: t + h, tag: id + ' 下' });
+    });
+    return { xs: xs, ys: ys };
+  }
+
+  // 在候选边里找最近的吸附点；返回 { d: 需要补的位移, at: 吸附线位置, tag }
+  function bestSnap(candidates, targets, thresh) {
+    var best = null;
+    for (var i = 0; i < candidates.length; i++) {
+      for (var j = 0; j < targets.length; j++) {
+        var d = targets[j].v - candidates[i];
+        if (Math.abs(d) <= thresh && (!best || Math.abs(d) < Math.abs(best.d))) {
+          best = { d: d, at: targets[j].v, tag: targets[j].tag };
+        }
+      }
+    }
+    return best;
+  }
+
+  function clearGuides() {
+    var st = stage();
+    if (!st) return;
+    var layer = st.querySelector('.guide-layer');
+    if (layer) layer.innerHTML = '';
+  }
+
+  function drawGuides(gx, gy) {
+    var st = stage();
+    if (!st) return;
+    var layer = st.querySelector('.guide-layer');
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = 'guide-layer';
+      st.appendChild(layer);
+    }
+    layer.innerHTML = '';
+    if (gx) {
+      var v = document.createElement('i');
+      v.className = 'g-v';
+      v.style.left = gx.at + 'px';
+      layer.appendChild(v);
+      if (SNAP_LABEL) {
+        var t = document.createElement('span');
+        t.className = 'g-tag';
+        t.style.left = (gx.at + 4) + 'px';
+        t.style.top = '6px';
+        t.textContent = gx.tag;
+        layer.appendChild(t);
+      }
+    }
+    if (gy) {
+      var h = document.createElement('i');
+      h.className = 'g-h';
+      h.style.top = gy.at + 'px';
+      layer.appendChild(h);
+      if (SNAP_LABEL) {
+        var t2 = document.createElement('span');
+        t2.className = 'g-tag';
+        t2.style.left = '6px';
+        t2.style.top = (gy.at + 4) + 'px';
+        t2.textContent = gy.tag;
+        layer.appendChild(t2);
+      }
+    }
+  }
+
+  // ── 拖拽 / 缩放（坐标换算除以画布缩放） ──
+  function beginDrag(e, mode, dir) {
+    var el = elById(selected);
+    if (!el) return;
+    var targets = snapTargets(selected);
+    drag = {
+      mode: mode, dir: dir || '',
+      sx: e.clientX, sy: e.clientY,
+      x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight,
+      el: el, cur: null,
+      tx: targets.xs, ty: targets.ys,
+      thresh: SNAP_PX / scale,
+    };
+    e.preventDefault();
+  }
+
+  function onMove(e) {
+    if (!drag) return;
+    var dx = (e.clientX - drag.sx) / scale;
+    var dy = (e.clientY - drag.sy) / scale;
+    var x = drag.x, y = drag.y, w = drag.w, h = drag.h;
+    var gx = null, gy = null;
+
+    if (drag.mode === 'move') {
+      x += dx; y += dy;
+      var bx = bestSnap([x, x + w / 2, x + w], drag.tx, drag.thresh);
+      if (bx) { x += bx.d; gx = bx; }
+      var by = bestSnap([y, y + h / 2, y + h], drag.ty, drag.thresh);
+      if (by) { y += by.d; gy = by; }
+    } else {
+      var d = drag.dir;
+      if (d.indexOf('w') >= 0) {
+        x += dx; w -= dx;
+        var bw = bestSnap([x], drag.tx, drag.thresh);
+        if (bw) { x += bw.d; w -= bw.d; gx = bw; }
+      }
+      if (d.indexOf('e') >= 0) {
+        w += dx;
+        var be = bestSnap([x + w], drag.tx, drag.thresh);
+        if (be) { w += be.d; gx = be; }
+      }
+      if (d.indexOf('n') >= 0) {
+        y += dy; h -= dy;
+        var bn = bestSnap([y], drag.ty, drag.thresh);
+        if (bn) { y += bn.d; h -= bn.d; gy = bn; }
+      }
+      if (d.indexOf('s') >= 0) {
+        h += dy;
+        var bs = bestSnap([y + h], drag.ty, drag.thresh);
+        if (bs) { h += bs.d; gy = bs; }
+      }
+    }
+
+    if (w < 8) { w = 8; }
+    if (h < 8) { h = 8; }
+    x = Math.round(x); y = Math.round(y); w = Math.round(w); h = Math.round(h);
+    drag.cur = { x: x, y: y, w: w, h: h };
+    var s = drag.el.style;
+    s.left = x + 'px'; s.top = y + 'px'; s.width = w + 'px'; s.height = h + 'px';
+    drawSelection();
+    drawGuides(gx, gy);
+  }
+
+  function onUp() {
+    if (!drag) return;
+    var cur = drag.cur, el = drag.el;
+    drag = null;
+    clearGuides();
+    if (!cur) return;
+    // 抹掉拖拽期间写的 inline 样式，由 Rust 写模型后再 apply 统一重建
+    el.style.left = ''; el.style.top = ''; el.style.width = ''; el.style.height = '';
+    post({ type: 'frame', id: selected, x: cur.x, y: cur.y, w: cur.w, h: cur.h });
+    drawSelection();
+  }
+
+  var panDrag = null;
+
+  host.addEventListener('mousedown', function (e) {
+    // 中键拖动 = 平移（deck 里若有全画布背景形状，就没有“空白处”可拖）
+    if (e.button === 1 && zoomAbs != null) {
+      panDrag = { sx: e.clientX, sy: e.clientY, px: panX, py: panY };
+      e.preventDefault();
+      return;
+    }
+    var handle = e.target && e.target.closest ? e.target.closest('.sel-overlay .h') : null;
+    if (handle && selected) { beginDrag(e, 'resize', handle.getAttribute('data-dir')); return; }
+    var el = e.target && e.target.closest ? e.target.closest('.el') : null;
+    if (el && host.contains(el)) {
+      var id = el.getAttribute('data-id');
+      if (selected !== id) select(id);
+      beginDrag(e, 'move', '');
+    } else {
+      clearSelection();
+      // 放大后：空白处按住拖动 = 平移画面
+      if (zoomAbs != null) { panDrag = { sx: e.clientX, sy: e.clientY, px: panX, py: panY }; e.preventDefault(); }
+    }
+  });
+
+  window.addEventListener('mousemove', function (e) {
+    if (!panDrag) return;
+    panX = panDrag.px + (e.clientX - panDrag.sx);
+    panY = panDrag.py + (e.clientY - panDrag.sy);
+    fit();
+  });
+  window.addEventListener('mouseup', function () { panDrag = null; });
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  window.addEventListener('resize', fit);
+
+  fit();
+  post({ type: 'ready' });
+
+  return {
+    apply: apply,
+    // 方案切换：只改 <html data-theme>（CSS 全部现成，不重排）
+    setScheme: function (id) { document.documentElement.dataset.theme = id; },
+    // 方案的颜色/字体改了以后，替换 head 里的 theme-css（预览壳不重载）
+    setThemeCss: function (css) {
+      var el = document.getElementById('theme-css');
+      if (el) el.textContent = css;
+    },
+    select: select,
+    clearSelection: clearSelection,
+    setZoom: setZoom,
+    setCanvas: setCanvas,
+    setCss: setCss,
+    runScript: runScript,
+    info: info,
+    toast: toast,
+  };
+})();
+"#;
+
+/// 预览壳：只加载一次；之后 Rust 用 `window.__ide.apply(...)` 增量更新
+#[allow(dead_code)]
+pub fn preview_shell(deck: &Deck, index: usize) -> String {
+    let mode = deck.default_scheme();
+    preview_shell_with_scheme(deck, index, &mode)
+}
+
+/// 指定「正在查看」的方案渲染预览壳（`mode` 通常来自 IDE 的 `preview_scheme`）
+pub fn preview_shell_with_scheme(deck: &Deck, index: usize, mode: &str) -> String {
+    let mut s = head(deck, "预览", PREVIEW_CSS, None, mode);
+    s.push_str(&format!("<style>{}</style>\n", webkit_prefix_css(EDIT_CSS)));
+    s.push_str("<div id=\"fit\"><div id=\"stage-host\">\n");
+    if let Some(slide) = deck.slides.get(index) {
+        s.push_str(&slide_html(deck, slide));
+    }
+    // 编辑模式**不放放映 chrome**（进度条/圆点/目录…）：那是放映态的东西，
+    // 想看得见就去「预览」模式（等价于打开导出 HTML）。
+    s.push_str("</div></div>\n<div id=\"toast\"></div>\n<style id=\"user-css\">");
+    s.push_str(&safe_css(&webkit_prefix_css(&deck.css)));
+    s.push_str("</style>\n<script>\n");
+    s.push_str(
+        &IDE_JS
+            .replace("__W__", &n(deck.meta.w))
+            .replace("__H__", &n(deck.meta.h)),
+    );
+    s.push_str("</script>\n</body>\n</html>\n");
+    s
+}
+
+// ───────────────────────────── 导出壳 JS（翻页 + chrome + 快捷键） ─────────────────────────────
+
+const EXPORT_JS: &str = r#"(function(){
+  var W=__W__, H=__H__;
+  var CFG=__CFG__;
+  var AP=__AP__;
+  var SCHEMES=__SCHEMES__;        // 可用方案 id 列表（首项 = 默认 dark）
+  var HAS_THEME=SCHEMES.length>1;
+  window.__schemes=SCHEMES;       // 供调试/测试读（不影响行为）
+  var slides=[].slice.call(document.querySelectorAll('.slide'));
+  // 缩放吸附：与编辑壳同一套策略（1x 屏放大时向下吸附到 0.5 步长；Retina / 缩小不变）
+  function crispScale(k){
+    var dpr=window.devicePixelRatio||1;
+    if(dpr>1.25 || k<1) return k;
+    var s=Math.floor(k*2+1e-6)/2;
+    return s>=1 && s>=k*0.92 ? s : k;   // 缩水超过 8% 就不吸附，保持铺满
+  }
+  var pg=document.getElementById('pg');
+  var bar=document.querySelector('#progress i');
+  var dotsBox=document.querySelector('.dots');
+  var prevBtn=document.querySelector('[data-nav="prev"]');
+  var nextBtn=document.querySelector('[data-nav="next"]');
+  var playBtn=document.querySelector('[data-nav="play"]');
+  var outlineBtn=document.getElementById('outline-btn');
+  var outline=document.getElementById('outline');
+  var outlineList=outline?outline.querySelector('ol'):null;
+  var themeBtn=document.getElementById('theme-btn');
+  var i=0;
+
+  function fit(){
+    var dpr=window.devicePixelRatio||1;
+    var k=crispScale(Math.min(window.innerWidth/W, window.innerHeight/H));
+    // 居中偏移取整到设备像素，避开双线性重采样造成的发虚
+    var tx=Math.round((window.innerWidth-W*k)/2*dpr)/dpr;
+    var ty=Math.round((window.innerHeight-H*k)/2*dpr)/dpr;
+    slides.forEach(function(s){
+      s.style.setProperty('--k', k);
+      s.style.setProperty('--tx', tx+'px');
+      s.style.setProperty('--ty', ty+'px');
+    });
+  }
+
+  function buildDots(){
+    if(!dotsBox) return;
+    slides.forEach(function(s,k){
+      var d=document.createElement('i');
+      d.title=s.getAttribute('data-title')||'';
+      d.addEventListener('click',function(e){ e.stopPropagation(); if(apRunning) apStop(); show(k); });
+      dotsBox.appendChild(d);
+    });
+  }
+
+  function buildOutline(){
+    if(!outlineList) return;
+    slides.forEach(function(s,k){
+      var li=document.createElement('li');
+      var b=document.createElement('b');
+      b.textContent=(k+1);
+      li.appendChild(b);
+      li.appendChild(document.createTextNode(s.getAttribute('data-title')||s.getAttribute('data-slide-id')||''));
+      li.addEventListener('click',function(){ if(apRunning) apStop(); show(k); closeOutline(); });
+      outlineList.appendChild(li);
+    });
+  }
+
+  function openOutline(){
+    if(!outline) return;
+    outline.classList.add('open');
+    // 打开时把当前页滚进视野（条目多的时候不用手动找）
+    var on=outline.querySelector('li.on');
+    if(on && on.scrollIntoView) on.scrollIntoView({block:'center'});
+  }
+  function closeOutline(){ if(outline) outline.classList.remove('open'); }
+
+  // ── 步骤引擎（reveal：逐个出现；focus：全部在场再轮流高亮） ──
+  var stepPos=0;
+
+  function modeOf(slide){ return (slide.getAttribute('data-step-mode')||'').trim(); }
+  function spotlightOn(slide){ return slide.getAttribute('data-spotlight')==='1'; }
+
+  function stepGroups(slide){
+    var els=[].slice.call(slide.querySelectorAll('[data-step]'));
+    var map={};
+    els.forEach(function(e){
+      var n=parseInt(e.getAttribute('data-step'),10)||0;
+      (map[n]=map[n]||[]).push(e);
+    });
+    var keys=Object.keys(map).map(Number).sort(function(a,b){return a-b});
+    var cfg=apCfgOf(slide);
+    var order=(cfg&&cfg.order&&cfg.order.length)?cfg.order:null;
+    if(order){
+      var out=[];
+      order.forEach(function(n){ if(map[n]) out.push(map[n]); });
+      keys.forEach(function(n){ if(order.indexOf(n)<0) out.push(map[n]); });
+      return out;
+    }
+    return keys.map(function(n){return map[n];});
+  }
+
+  // focus 模式的高亮候选：优先带 data-focusable 的组，没有就退回全部
+  function focusGroups(slide){
+    var g=stepGroups(slide);
+    var f=g.filter(function(grp){
+      return grp.some(function(e){ return e.getAttribute('data-focusable')==='1'; });
+    });
+    return f.length?f:g;
+  }
+
+  function resetSteps(){
+    slides.forEach(function(s){
+      s.classList.remove('steps-mode','spotlight');
+      [].slice.call(s.querySelectorAll('[data-step]')).forEach(function(e){
+        e.classList.remove('shown','step-current','active');
+      });
+    });
+    stepPos=0;
+  }
+
+  function enterSteps(slide){
+    var mode=modeOf(slide);
+    if(!mode||mode==='none') return;
+    slide.classList.add('steps-mode');
+    if(mode==='focus'){
+      // 全部在场，等着轮流高亮
+      [].slice.call(slide.querySelectorAll('[data-step]')).forEach(function(e){ e.classList.add('shown'); });
+    }
+  }
+
+  function revealNext(slide){
+    var g=stepGroups(slide);
+    if(stepPos>=g.length) return false;
+    [].slice.call(slide.querySelectorAll('.step-current')).forEach(function(e){ e.classList.remove('step-current'); });
+    g[stepPos].forEach(function(e){ e.classList.add('shown'); });
+    if(g[stepPos][0]) g[stepPos][0].classList.add('step-current');
+    if(spotlightOn(slide)) slide.classList.add('spotlight');
+    stepPos++;
+    return true;
+  }
+
+  function focusNext(slide){
+    var g=focusGroups(slide);
+    if(stepPos>=g.length) return false;
+    [].slice.call(slide.querySelectorAll('[data-step].active')).forEach(function(e){ e.classList.remove('active'); });
+    g[stepPos].forEach(function(e){ e.classList.add('active'); });
+    slide.classList.add('spotlight');
+    stepPos++;
+    return true;
+  }
+
+  function stepBack(slide){
+    var mode=modeOf(slide);
+    if(!mode||stepPos<=0) return false;
+    var g=(mode==='focus')?focusGroups(slide):stepGroups(slide);
+    stepPos--;
+    if(mode==='focus'){
+      [].slice.call(slide.querySelectorAll('[data-step].active')).forEach(function(e){ e.classList.remove('active'); });
+      if(stepPos>0){ g[stepPos-1].forEach(function(e){ e.classList.add('active'); }); }
+      else { slide.classList.remove('spotlight'); }
+    } else {
+      g[stepPos].forEach(function(e){ e.classList.remove('shown','step-current'); });
+      [].slice.call(slide.querySelectorAll('.step-current')).forEach(function(e){ e.classList.remove('step-current'); });
+      if(stepPos>0){
+        [].slice.call(slide.querySelectorAll('.step-current')).forEach(function(e){ e.classList.remove('step-current'); });
+        if(g[stepPos-1][0]) g[stepPos-1][0].classList.add('step-current');
+      } else if(!spotlightOn(slide)){
+        slide.classList.remove('spotlight');
+      } else {
+        slide.classList.remove('spotlight');
+      }
+    }
+    return true;
+  }
+
+  // 前进：先把当前页的步骤走完，再翻页
+  function next(){
+    if(apRunning) apStop();
+    var s=slides[i];
+    if(s){
+      var mode=modeOf(s);
+      if(mode==='reveal' && revealNext(s)) return;
+      if(mode==='focus' && focusNext(s)) return;
+    }
+    show(i+1, 1);
+  }
+
+  // 后退：先把当前页的步骤退回去，再翻页
+  function prev(){
+    if(apRunning) apStop();
+    var s=slides[i];
+    if(s && stepBack(s)) return;
+    show(i-1, -1);
+  }
+
+  function show(n, dir){
+    var target=Math.max(0,Math.min(slides.length-1,n));
+    var forward=(dir===undefined)?(target>=i):(dir>=0);
+    resetSteps();
+    i=target;
+    slides.forEach(function(s,k){
+      s.classList.toggle('active',k===i);
+      s.classList.toggle('from-top', k===i && !forward);
+    });
+    enterSteps(slides[i]);
+    if(pg) pg.textContent=(slides.length?i+1:0)+' / '+slides.length;
+    if(bar) bar.style.width=((i+1)/Math.max(1,slides.length)*100)+'%';
+    if(dotsBox){
+      Array.prototype.forEach.call(dotsBox.children,function(d,k){
+        d.classList.toggle('on',k===i);
+        d.classList.toggle('done',k<i);
+      });
+    }
+    if(outlineList){
+      Array.prototype.forEach.call(outlineList.children,function(li,k){
+        li.classList.toggle('on',k===i);
+      });
+    }
+    if(prevBtn) prevBtn.disabled=(i===0);
+    if(nextBtn) nextBtn.disabled=(i===slides.length-1);
+    if(location.hash!=='#'+(i+1)) history.replaceState(null,'','#'+(i+1));
+  }
+
+  // ── 自动播放 ──
+  var apRunning=false, apToken=0, apTimer=null;
+
+  function slideId(slide){ return slide.getAttribute('data-slide-id')||''; }
+  function apCfgOf(slide){ return (AP.slides&&AP.slides[slideId(slide)])||{}; }
+  function apStop(){
+    apRunning=false; apToken++;
+    if(apTimer){ clearTimeout(apTimer); apTimer=null; }
+    if(playBtn){ playBtn.textContent='▶'; playBtn.classList.remove('playing'); playBtn.setAttribute('aria-label','自动播放'); }
+  }
+  function apStart(){
+    if(!AP.enabled) return;
+    apRunning=true; apToken++;
+    if(playBtn){ playBtn.textContent='⏸'; playBtn.classList.add('playing'); playBtn.setAttribute('aria-label','暂停播放'); }
+    apTick();
+  }
+  function apLater(ms, token, fn){
+    apTimer=setTimeout(function(){ if(token===apToken && apRunning) fn(); }, ms);
+  }
+  function apTick(){
+    var token=apToken;
+    var s=slides[i];
+    if(!s){ apStop(); return; }
+    var mode=modeOf(s);
+    var cfg=apCfgOf(s);
+    var durs=cfg.durations||[];
+    var dflt=(AP.defaultDuration||2)*1000;
+    var dur=function(k){ var v=durs[k]; return (v==null?dflt:v*1000); };
+
+    if(mode==='reveal' || mode==='focus'){
+      var g=(mode==='focus')?focusGroups(s):stepGroups(s);
+      if(stepPos < g.length){
+        var ok=(mode==='reveal')?revealNext(s):focusNext(s);
+        if(ok){ apLater(dur(stepPos-1), token, apTick); return; }
+      }
+    }
+    // 步骤走完：停顿 slideDelay 再翻页
+    apLater((AP.slideDelay||0)*1000, token, function(){
+      if(i+1 < slides.length){ show(i+1, 1); apTick(); }
+      else { apStop(); }
+    });
+  }
+  function apToggle(){ apRunning ? apStop() : apStart(); }
+
+  function themeGlyph(t){ return t==='dark'?'☀':(t==='light'?'☾':'◑'); }
+  function setTheme(t){
+    document.documentElement.dataset.theme=t;
+    if(themeBtn){ themeBtn.textContent=themeGlyph(t); themeBtn.title='方案：'+t; }
+    if(CFG.remember){ try{ localStorage.setItem('hppt-theme',t); }catch(e){} }
+  }
+  // T 键 / 按钮：在全部方案之间循环（dark → light → jbf-blue → jbf-dark → …）
+  function toggleTheme(){
+    if(!HAS_THEME) return;
+    var cur=document.documentElement.dataset.theme||'dark';
+    var k=SCHEMES.indexOf(cur);
+    setTheme(SCHEMES[(k+1)%SCHEMES.length]);
+  }
+
+  window.addEventListener('resize',fit);
+
+  window.addEventListener('keydown',function(e){
+    if(e.metaKey||e.ctrlKey||e.altKey) return;
+    var k=e.key;
+    if(k==='ArrowRight'||k===' '||k==='PageDown'||k==='ArrowDown'||k==='Enter'){ next(); e.preventDefault(); }
+    else if(k==='ArrowLeft'||k==='PageUp'||k==='ArrowUp'||k==='Backspace'){ prev(); e.preventDefault(); }
+    else if(k==='Home'){ show(0); }
+    else if(k==='End'){ show(slides.length-1); }
+    else if(k==='Escape'){
+      // 目录开着先关目录；否则在 IDE 的「预览」里退出预览（独立打开导出件时无 window.ipc，不生效）
+      if(outline&&outline.classList.contains('open')) closeOutline();
+      else if(window.ipc){ try{ window.ipc.postMessage(JSON.stringify({type:'exit-preview'})); }catch(err){} }
+    }
+    else if(k==='o'||k==='O'){ outline&&outline.classList.contains('open')?closeOutline():openOutline(); }
+    else if(k==='t'||k==='T'){ toggleTheme(); }
+    else if(k==='p'||k==='P'){ apToggle(); e.preventDefault(); }
+    else if(k==='f'||k==='F'){
+      if(document.fullscreenElement) document.exitFullscreen();
+      else if(document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+    }
+  });
+
+  // ── S5：折叠 / 点击聚焦 / 跳页 ──
+  function toggleFold(tr){
+    var open=tr.getAttribute('data-fold-open')==='1';
+    var nextState=!open;
+    tr.setAttribute('data-fold-open',nextState?'1':'0');
+    tr.classList.toggle('fold-open',nextState);
+    (tr.getAttribute('data-fold')||'').split(',').map(function(x){return x.trim()}).filter(Boolean).forEach(function(id){
+      var t=document.querySelector('.slide [data-id="'+id+'"]');
+      if(t){ t.classList.toggle('fold-hidden',!nextState); }
+    });
+    if(tr.getAttribute('data-type')==='text'){
+      var lab=nextState?tr.getAttribute('data-less'):tr.getAttribute('data-more');
+      if(lab) tr.textContent=lab;
+    }
+  }
+
+  function refreshSpotlight(slide){
+    var any=slide.querySelectorAll('[data-action="focus"].active, [data-step].active').length>0;
+    if(any && slide.getAttribute('data-spotlight')==='1') slide.classList.add('spotlight');
+    else if(!slide.querySelectorAll('[data-step].active').length) slide.classList.remove('spotlight');
+  }
+
+  function toggleFocusAct(el){
+    var slide=slides[i];
+    var was=el.classList.contains('active');
+    [].slice.call(slide.querySelectorAll('[data-action="focus"].active')).forEach(function(x){x.classList.remove('active');});
+    if(!was){
+      var g=el.getAttribute('data-group');
+      var members = g ? [].slice.call(slide.querySelectorAll('[data-group="'+g+'"]')) : [el];
+      members.forEach(function(x){ x.classList.add('active'); });
+    }
+    refreshSpotlight(slide);
+  }
+
+  function jumpToSlideId(id){
+    var k=-1;
+    for(var n=0;n<slides.length;n++){ if(slides[n].getAttribute('data-slide-id')===id){ k=n; break; } }
+    if(k>=0){ if(apRunning) apStop(); show(k); }
+  }
+
+  window.addEventListener('click',function(e){
+    var t=e.target;
+    if(t && t.closest){
+      var fold=t.closest('[data-fold]');
+      if(fold){ e.stopPropagation(); toggleFold(fold); return; }
+      var act=t.closest('[data-action]');
+      if(act){
+        var kind=act.getAttribute('data-action');
+        if(kind==='focus'){ toggleFocusAct(act); return; }
+        if(kind==='goto'){ jumpToSlideId(act.getAttribute('data-goto')); return; }
+        if(kind==='toggle'){
+          var tgt=document.querySelector('.slide [data-id="'+act.getAttribute('data-target')+'"]');
+          if(tgt) tgt.classList.toggle('fold-hidden');
+          return;
+        }
+      }
+      if(t.closest('.nav,#pg,.chrome-btn,#outline,.dots')) return;
+    }
+    if(outline&&outline.classList.contains('open')){ closeOutline(); return; }
+    // 左 32% 回退，其余前进（与参考实现一致）
+    if(e.clientX < window.innerWidth*0.32) prev(); else next();
+  });
+
+  // ── #11 触摸滑动翻页 ──
+  var tx=0, ty=0;
+  window.addEventListener('touchstart',function(e){
+    if(e.touches.length!==1) return;
+    tx=e.touches[0].clientX; ty=e.touches[0].clientY;
+  },{passive:true});
+  window.addEventListener('touchend',function(e){
+    if(e.changedTouches.length!==1) return;
+    var dx=e.changedTouches[0].clientX-tx;
+    var dy=e.changedTouches[0].clientY-ty;
+    if(Math.abs(dx)<56 || Math.abs(dx)<Math.abs(dy)) return;
+    if(dx<0) next(); else prev();
+  },{passive:true});
+
+  if(prevBtn) prevBtn.addEventListener('click',function(e){ e.stopPropagation(); prev(); });
+  if(nextBtn) nextBtn.addEventListener('click',function(e){ e.stopPropagation(); next(); });
+  if(outlineBtn) outlineBtn.addEventListener('click',function(e){
+    e.stopPropagation();
+    outline&&outline.classList.contains('open')?closeOutline():openOutline();
+  });
+  if(outline) outline.addEventListener('click',function(e){
+    if(e.target===outline) closeOutline();
+  });
+  if(themeBtn) themeBtn.addEventListener('click',function(e){ e.stopPropagation(); toggleTheme(); });
+  if(playBtn) playBtn.addEventListener('click',function(e){ e.stopPropagation(); apToggle(); });
+
+  // 主题：data-theme 已由 head 里的防闪脚本定好，这里只同步按钮外观
+  if(themeBtn && HAS_THEME){
+    var curTheme=document.documentElement.dataset.theme||'dark';
+    themeBtn.textContent=themeGlyph(curTheme);
+    themeBtn.title='方案：'+curTheme;
+  }
+
+  buildDots();
+  buildOutline();
+  // 提示条：出现 0.5s 后显示，5.2s 后淡出（与参考一致）
+  var hintEl=document.querySelector('.hint');
+  if(hintEl){
+    setTimeout(function(){ hintEl.classList.add('show'); }, 500);
+    setTimeout(function(){ hintEl.classList.remove('show'); }, 5200);
+  }
+  var start=parseInt((location.hash||'#1').slice(1),10);
+  show(isNaN(start)?0:start-1);
+  fit();
+  // 与参考实现一致：autoStart 延迟 0.8s 再开始，避免打开就跳页
+  if(AP.enabled && AP.autoStart){
+    setTimeout(function(){ if(!apRunning) apStart(); }, (AP.autoStartDelay!=null?AP.autoStartDelay:0.8)*1000);
+  }
+})();"#;
+
+/// 翻页过渡 CSS：`.slide` 用 opacity/visibility + transform 进出场
+/// 注意：缩放走 `--k` 变量（JS 只设 `--k`，不再直接写 transform），这样 `translate` 才能叠上去
+fn transition_css(deck: &Deck) -> String {
+    let t = &deck.transition;
+    let dist = n(t.distance);
+    let (ex, ey, ex_top, ey_top) = match t.kind.as_str() {
+        "slide-x" => (
+            "var(--t-dist)".to_string(),
+            "0px".to_string(),
+            "calc(-1 * var(--t-dist))".to_string(),
+            "0px".to_string(),
+        ),
+        "slide-y" => (
+            "0px".to_string(),
+            "var(--t-dist)".to_string(),
+            "0px".to_string(),
+            "calc(-1 * var(--t-dist))".to_string(),
+        ),
+        _ => ("0px".into(), "0px".into(), "0px".into(), "0px".into()),
+    };
+    let duration = if t.kind == "none" { 0 } else { t.duration };
+    let mut css = format!(
+        ":root{{--t-dist:{dist}px;--t-dur:{duration}ms;--t-ease:{};}}\n",
+        t.easing
+    );
+    css.push_str(
+        ".slide220{transform:translate(var(--tx,0px),var(--ty,0px)) scale(var(--k,1)) translate(var(--ex,0px),var(--ey,0px));\
+opacity:0;visibility:hidden;\
+transition:opacity var(--t-dur) var(--t-ease),transform var(--t-dur) var(--t-ease),visibility var(--t-dur);}\n"
+            .replace(".slide220", ".slide")
+            .as_str(),
+    );
+    css.push_str(&format!(
+        ".slide:not(.active){{--ex:{ex};--ey:{ey};}}\n"
+    ));
+    if t.direction_aware {
+        css.push_str(&format!(
+            ".slide.from-top:not(.active){{--ex:{ex_top};--ey:{ey_top};}}\n"
+        ));
+    }
+    css.push_str(".slide.active{--ex:0px;--ey:0px;opacity:1;visibility:visible;}\n");
+
+    // 步骤 / 聚光灯
+    css.push_str(
+        ".slide.steps-mode [data-step]{opacity:0;translate:0 14px;\
+transition:opacity .5s ease,translate .5s ease;}\n\
+.slide.steps-mode [data-step][data-step-effect=\"fade\"]{translate:0 0;}\n\
+.slide.steps-mode [data-step][data-step-effect=\"none\"]{translate:0 0;transition:none;}\n\
+.slide.steps-mode [data-step].shown{opacity:1;translate:0 0;}\n\
+.slide.steps-mode [data-step].step-current{box-shadow:0 0 0 1px var(--accent);}\n\
+.slide.steps-mode [data-step].active{box-shadow:0 0 0 1px var(--accent),0 0 26px -6px var(--accent);}\n\
+.slide.steps-mode.spotlight [data-step].shown:not(.active){opacity:.34;}\n",
+    );
+    css
+}
+
+// ───────────────────────────── 导出文档（单文件） ─────────────────────────────
+
+/// 放映 chrome（进度条 / 导航圆点 / 页码 / 提示条 / 目录面板 / 主题按钮）
+/// 导出件与编辑器预览**共用同一份**：预览里看到的和导出后一致。
+const CHROME_CSS: &str = r#"/* ── 放映 chrome ──
+   全部复用内容色板（--card/--line/--muted/--fg/--accent/--violet/--scrim/--hl-bg），
+   注意：参考用的 --ink 在本模型里叫 --fg（同值 #e6edf7）
+   不再另建一套 --chrome-*：浅色主题自动跟随，且和参考逐值一致。 */
+/* 进度条 = 3px 高的轨道 + 内部渐变填充（参考只有填充段，第 1 页仅 4% 宽，看不见） */
+#progress{position:fixed;left:0;top:0;height:3px;width:100%;z-index:30;background:var(--line);}
+#progress i{display:block;height:100%;width:0;
+  background:linear-gradient(90deg,var(--accent),var(--violet));
+  transition:width .26s ease;}
+#pg{position:fixed;right:clamp(14px,2.4vw,26px);bottom:clamp(16px,2.6vh,28px);z-index:30;
+  font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--muted);
+  background:var(--card);border:1px solid var(--line);border-radius:999px;
+  padding:6px 11px;backdrop-filter:blur(10px);user-select:none;pointer-events:none;}
+.chrome-btn{position:fixed;z-index:30;cursor:pointer;
+  color:var(--muted);background:var(--card);border:1px solid var(--line);
+  backdrop-filter:blur(10px);}
+.chrome-btn:hover{color:var(--accent);border-color:var(--accent);}
+#theme-btn{right:clamp(14px,2.4vw,26px);top:clamp(14px,2.4vh,26px);width:38px;height:38px;
+  border-radius:50%;font-size:16px;color:var(--fg);
+  display:grid;place-items:center;padding:0;transition:border-color .2s,transform .2s;}
+#theme-btn:hover{border-color:var(--accent);color:var(--fg);transform:rotate(18deg);}
+#outline-btn{left:clamp(14px,2.4vw,26px);bottom:clamp(16px,2.6vh,28px);
+  font-size:12px;border-radius:999px;padding:6px 12px;}
+.nav{position:fixed;left:50%;bottom:clamp(14px,2.4vh,26px);transform:translateX(-50%);z-index:30;
+  display:flex;align-items:center;gap:10px;padding:7px 12px;border-radius:999px;
+  border:1px solid var(--line);background:var(--card);backdrop-filter:blur(10px);}
+.nav button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:12.8px;
+  cursor:pointer;padding:6px 10px;border-radius:999px;transition:background .18s,color .18s;}
+.nav button:hover:not(:disabled){background:var(--hl-bg);color:var(--accent);}
+.nav button:disabled{opacity:.34;cursor:default;}
+.dots{display:flex;gap:6px;align-items:center;}
+.dots i{width:7px;height:7px;border-radius:50%;background:var(--line);cursor:pointer;
+  transition:background .2s,transform .2s,width .2s;}
+.dots i:hover{background:var(--muted);}
+.dots i.on{background:var(--accent);transform:scale(1.25);}
+.dots i.done{background:var(--hl-line);}
+.hint{position:fixed;left:50%;bottom:clamp(58px,8vh,78px);transform:translateX(-50%);z-index:29;
+  font-size:12px;color:var(--muted);background:var(--card);border:1px solid var(--line);
+  border-radius:999px;padding:6px 14px;backdrop-filter:blur(10px);white-space:nowrap;
+  opacity:0;transition:opacity .4s;pointer-events:none;}
+.hint.show{opacity:1;}
+/* 目录面板自身是唯一的滚动容器：条目多了滚这里，网页整体（html/body）不滚 */
+#outline{position:fixed;inset:0;display:none;background:var(--scrim);z-index:40;
+  overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+  padding:clamp(20px,5vh,60px);backdrop-filter:blur(6px);align-content:center;}
+#outline.open{display:grid;}
+#outline-inner{max-width:760px;width:100%;margin-inline:auto;}
+#outline h3{font-size:clamp(16px,1.5vw,19px);font-weight:700;line-height:1.45;
+  color:var(--fg);margin:0 0 14px;}
+#outline ol{list-style:none;margin:0;padding:0;display:grid;gap:6px;}
+#outline li{display:flex;gap:12px;align-items:baseline;padding:10px 14px;border-radius:10px;
+  border:1px solid transparent;background:transparent;cursor:pointer;
+  color:var(--muted);font-size:clamp(14px,1.2vw,16px);
+  transition:border-color .2s,color .2s,background .2s;}
+#outline li b{font:12px/1 ui-monospace,Menlo,monospace;opacity:.7;min-width:22px;}
+#outline li:hover{background:var(--card);border-color:var(--line);color:var(--fg);}
+#outline li.on{border-color:var(--accent);color:var(--accent);}
+"#;
+
+const EXPORT_CSS: &str = r#"html,body{height:100%;overflow:hidden;background:var(--bg,#0b1220);}
+.deck{position:fixed;inset:0;}
+.slide{display:block;position:absolute;left:0;top:0;transform-origin:0 0;}
+/* chrome 元素在画布之外，必须让 body 继承正文字体，否则回退成 Times（提示条会宽 20px） */
+html,body{font-family:var(--font-body);}
+
+/* @@CHROME@@ */
+/* 交互（S5）：点击聚焦 / 折叠 / 折叠隐藏 */
+[data-action="focus"],[data-fold]{cursor:pointer;}
+[data-action="focus"].active{border-color:var(--accent);
+  box-shadow:0 0 0 1px var(--accent),0 0 26px -6px var(--accent);transform:translateY(-2px);}
+.slide.spotlight [data-action="focus"]:not(.active){opacity:.34;}
+.fold-hidden{display:none !important;}
+
+@media print{
+  html,body{height:auto;overflow:visible;background:#fff;}
+  .fold-hidden{display:block !important;}
+  .deck{position:static;}
+  .slide{display:block !important;position:relative;left:auto;top:auto;transform:none !important;
+         opacity:1 !important;visibility:visible !important;
+         page-break-after:always;break-after:page;}
+  .slide.steps-mode [data-step]{opacity:1 !important;translate:0 0 !important;}
+  .slide.steps-mode.spotlight [data-step].shown:not(.active){opacity:1 !important;}
+  #pg,#progress,.nav,.dots,.hint,.chrome-btn,#outline{display:none !important;}
+}
+"#;
+
+/// 单文件 HTML：所有页 + 翻页 / 适应窗口 / 全屏 / 打印，无任何外部依赖
+///
+/// 方案用工程的默认方案（`theme.mode`）；GUI 的「导出」走
+/// `export_document_with_scheme`，带上「正在查看」的方案。
+#[allow(dead_code)]
+pub fn export_document(deck: &Deck) -> String {
+    let mode = deck.default_scheme();
+    export_document_with_scheme(deck, &mode, true)
+}
+
+/// 指定方案 id 渲染整份导出 HTML。
+///
+/// `remember` 为 false 时忽略 localStorage，保证 `mode` 就是最终生效的方案。
+pub fn export_document_with_scheme(deck: &Deck, mode: &str, remember: bool) -> String {
+    let extra = format!(
+        "{}{}",
+        EXPORT_CSS.replace("/* @@CHROME@@ */", CHROME_CSS),
+        transition_css(deck)
+    );
+    let boot = theme_boot_script(mode, remember && deck.theme.remember);
+    let mut s = head(deck, &deck.meta.title, &extra, Some(&boot), mode);
+    s.push_str("<div class=\"deck\">\n");
+    for slide in &deck.slides {
+        s.push_str(&slide_html(deck, slide));
+    }
+    s.push_str("</div>\n");
+    if !deck.css.trim().is_empty() {
+        s.push_str("<style id=\"user-css\">");
+        s.push_str(&safe_css(&webkit_prefix_css(&deck.css)));
+        s.push_str("</style>\n");
+    }
+    if !deck.js.trim().is_empty() {
+        s.push_str("<script>\ntry {\n");
+        s.push_str(&deck.js.replace("</script", "<\\/script"));
+        s.push_str("\n} catch (e) { console.error('deck.js:', e); }\n</script>\n");
+    }
+    // ── 放映 chrome 标记（按 deck.chrome 开关） ──
+    let c = &deck.chrome;
+    let has_light = !deck.theme.light.is_empty(); // 仍有其它用途时保留
+    if c.progress {
+        s.push_str("<div id=\"progress\"><i></i></div>\n");
+    }
+    if c.nav || c.dots {
+        s.push_str("<div class=\"nav\">\n");
+        if c.nav {
+            s.push_str("  <button data-nav=\"prev\" aria-label=\"上一页\">‹</button>\n");
+        }
+        if deck.autoplay.enabled {
+            s.push_str("  <button data-nav=\"play\" aria-label=\"自动播放\">▶</button>\n");
+        }
+        if c.dots {
+            s.push_str("  <div class=\"dots\"></div>\n");
+        }
+        if c.nav {
+            s.push_str("  <button data-nav=\"next\" aria-label=\"下一页\">›</button>\n");
+        }
+        s.push_str("</div>\n");
+    }
+    if c.counter {
+        s.push_str("<div id=\"pg\"></div>\n");
+    }
+    if c.outline {
+        s.push_str("<button id=\"outline-btn\" class=\"chrome-btn\" aria-label=\"打开目录\">☰ 目录</button>\n");
+        s.push_str("<div id=\"outline\"><div id=\"outline-inner\"><h3>目录</h3><ol></ol></div></div>\n");
+    }
+    let scheme_ids: Vec<String> = deck
+        .scheme_list()
+        .into_iter()
+        .filter(|(id, _, _)| deck.scheme_exists(id))
+        .map(|(id, _, _)| id)
+        .collect();
+    if scheme_ids.len() > 1 {
+        s.push_str("<button id=\"theme-btn\" class=\"chrome-btn\" aria-label=\"切换方案\">☀</button>\n");
+    }
+    if c.hint {
+        s.push_str("<div class=\"hint\">←/→ 翻页 · P 播放 · T 主题 · O 目录 · F 全屏</div>\n");
+    }
+
+    let cfg = format!(
+        "{{progress:{},dots:{},counter:{},nav:{},outline:{},hint:{},theme:{},remember:{}}}",
+        c.progress, c.dots, c.counter, c.nav, c.outline, c.hint, has_light, deck.theme.remember
+    );
+    let ap_cfg = format!(
+        "{{enabled:{},autoStart:{},autoStartDelay:{},defaultDuration:{},slideDelay:{},slides:{}}}",
+        deck.autoplay.enabled,
+        deck.autoplay.auto_start,
+        n(deck.autoplay.auto_start_delay),
+        n(deck.autoplay.default_duration),
+        n(deck.autoplay.slide_delay),
+        serde_json::to_string(&deck.autoplay.slides).unwrap_or_else(|_| "{}".into()),
+    );
+    let js = EXPORT_JS
+        .replace("__W__", &n(deck.meta.w))
+        .replace("__H__", &n(deck.meta.h))
+        .replace("__CFG__", &cfg)
+        .replace("__AP__", &ap_cfg)
+        .replace(
+            "__SCHEMES__",
+            &serde_json::to_string(&scheme_ids).unwrap_or_else(|_| "[\"dark\"]".into()),
+        );
+    s.push_str("<script>\n");
+    s.push_str(&js);
+    s.push_str("\n</script>\n</body>\n</html>\n");
+    s
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::webkit_prefix_css;
+
+    #[test]
+    fn adds_webkit_duplicate_before_standard() {
+        let out = webkit_prefix_css(".a{transform:scale(2);backdrop-filter:blur(4px);color:red;}");
+        assert!(out.contains("-webkit-transform:scale(2);transform:scale(2);"), "{out}");
+        assert!(out.contains("-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);"), "{out}");
+        // 不需要前缀的属性原样保留
+        assert!(out.contains("color:red;"));
+        assert!(!out.contains("-webkit-color"));
+    }
+
+    #[test]
+    fn keeps_custom_props_selectors_and_at_rules() {
+        let out = webkit_prefix_css(":root{--w:1280px;}@media print{.s{transform:none!important;}}");
+        assert!(out.contains("--w:1280px;"), "{out}");
+        assert!(!out.contains("-webkit---w"), "{out}");
+        assert!(out.contains("@media print{.s{-webkit-transform:none!important;transform:none!important;}}"), "{out}");
+    }
+
+    #[test]
+    fn does_not_break_strings_or_urls_with_semicolons() {
+        let out = webkit_prefix_css(r#".a{content:"x;y";background:url(a;b.png);user-select:none;}"#);
+        assert!(out.contains(r#"content:"x;y";"#), "{out}");
+        assert!(out.contains("background:url(a;b.png);"), "{out}");
+        assert!(out.contains("-webkit-user-select:none;user-select:none;"), "{out}");
+    }
+
+    #[test]
+    fn idempotent_and_skips_existing_prefix() {
+        let once = webkit_prefix_css(".a{-webkit-transform:none;transform:none;}");
+        assert_eq!(once.matches("-webkit-transform").count(), 1, "{once}");
+        let twice = webkit_prefix_css(&once);
+        assert_eq!(twice.matches("-webkit-transform").count(), 1, "{twice}");
+    }
+}
+
+#[cfg(test)]
+mod theme_mode_tests {
+    use super::{export_document, export_document_with_scheme, preview_shell_with_scheme};
+    use crate::model::{Deck, Theme};
+
+    #[test]
+    fn preview_and_export_use_requested_scheme_not_default() {
+        let mut deck = Deck::default();
+        deck.theme.mode = "dark".into();
+        deck.theme.remember = true;
+        // 「正在查看」的方案 ≠ 默认方案时，导出/预览的 data-theme 必须是正在查看的那个
+        let html = export_document_with_scheme(&deck, "light", false);
+        assert!(html.contains("data-theme=\"light\""), "head 没写 light");
+        assert!(
+            html.contains("dataset.theme=(s||m)") && html.contains("r=false"),
+            "remember 关不掉：localStorage 会顶掉正在查看的方案"
+        );
+        let shell = preview_shell_with_scheme(&deck, 0, "light");
+        assert!(shell.contains("data-theme=\"light\""));
+        // 默认导出仍用 deck.theme.mode
+        let def = export_document(&deck);
+        assert!(def.contains("data-theme=\"dark\""));
+        // 居中偏移走 --tx/--ty（设备像素取整），不再用 translate(-50%,-50%) 分数偏移
+        assert!(html.contains("translate(var(--tx,0px),var(--ty,0px)) scale(var(--k,1))"));
+        assert!(!html.contains("translate(-50%,-50%)"));
+        assert!(html.contains("setProperty('--tx'"));
+        // 编辑壳的 #fit 也改成 0/0 + transform-origin 0 0（平移由 JS 取整）
+        assert!(shell.contains("#fit{position:absolute;left:0;top:0;"));
+        // 锐利缩放（k 吸附）常开，不再有开关/占位符
+        assert!(!html.contains("__CRISP__") && !shell.contains("__CRISP__"));
+        assert!(html.contains("k*0.92") && shell.contains("k * 0.92"));
+        assert!(html.contains("crispScale") && shell.contains("crispScale"));
+        assert!(!shell.contains("setCrisp"));
+        let _ = Theme::default();
+    }
+}
