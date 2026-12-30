@@ -34,9 +34,40 @@ gpui::actions!(
     [
         NewDeck, OpenDeck, SaveDeck, SaveDeckAs, ImportMarkdown, ExportHtml, ThemeDark, ThemeLight,
         ZoomFit, Zoom100, Zoom150, Ratio169, Ratio43, Shortcuts, About, ModelConfig,
-        NewSlide, DeleteSlide, PrevSlide, NextSlide, TogglePreview, Undo, Redo
+        NewSlide, DeleteSlide, PrevSlide, NextSlide, TogglePreview, Undo, Redo,
+        NewOutline, GenerateDeck, StageOutline, StageSchema, StagePreview,
+        AddTextElement, AddShapeElement, PromptConfig
     ]
 );
+
+/// 三阶段流水线（单一状态，取代原来的 outline_mode + preview_mode 两个 bool）
+///
+/// `Outline` 概要 → `Schema` 工程（拖拽编辑） → `Output` 预览导出
+/// 详见 `design/designs/three-stage-flow.md`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Outline,
+    Schema,
+    Output,
+}
+
+impl Stage {
+    /// 中文名字（阶段条 / 状态栏）
+    fn label(self) -> &'static str {
+        match self {
+            Stage::Outline => "概要",
+            Stage::Schema => "工程",
+            Stage::Output => "预览导出",
+        }
+    }
+}
+
+/// ② 里可折叠的两个面板
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidePanel {
+    Console,
+    Chat,
+}
 
 /// AI Chat 的一条消息
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,9 +130,8 @@ pub struct App {
     pending_style_sync: bool,
     /// 预览缩放：0 = 适应窗口，否则为绝对缩放（1.0 = 100%）
     preview_zoom: f32,
-    /// 「预览」模式：WebView 里装的是**导出 HTML 本体**（与 ⌘E 导出件完全一致），
-    /// 编辑模式装的是 preview_shell（可选中/拖拽，不放 chrome）
-    preview_mode: bool,
+    /// 当前阶段（概要 / 工程 / 预览导出）：视图、WebView 显隐、主按钮全看它
+    stage: Stage,
     /// 下拉菜单正展开：原生 WebView 是窗口子视图，会盖住 GPUI 的菜单浮层，
     /// 所以菜单展开期间要先把它藏起来（关闭后恢复）
     menu_open: bool,
@@ -109,21 +139,47 @@ pub struct App {
     dialog_open: bool,
     /// 右侧面板当前标签：0=文档 1=元素 2=放映（旧面板；UI 已换成 AI Chat）
     right_tab: u8,
-    /// 大模型配置（`~/.hppt-ide/config.json`）
+    /// 大模型配置（工程目录下的 `.hppt-ide/config.json`，见 `store::config_path`）
     ai_config: store::AiConfig,
     /// AI Chat 消息列表
     chat_msgs: Vec<ChatMsg>,
-    /// 配置弹窗里的四个输入框
+    /// 大模型配置弹窗：接口地址 / API Key / 模型
     cfg_base_input: Entity<InputState>,
     cfg_key_input: Entity<InputState>,
     cfg_model_input: Entity<InputState>,
-    cfg_sys_input: Entity<InputState>,
+    /// 点了弹窗里的「清除已保存的 Key」：等下一次 render 落盘（那边有 Window 弹对话框）
+    pending_clear_key: bool,
+    /// 提示词配置弹窗：系统 / 概要 / 工程（三段都是多行）
+    cfg_sys_prompt_input: Entity<TextareaState>,
+    cfg_outline_prompt_input: Entity<TextareaState>,
+    cfg_deck_prompt_input: Entity<TextareaState>,
     /// AI Chat 输入框
     chat_input: Entity<InputState>,
-    /// AI Chat 是否把「工程 Schema + 当前全部 Slide」作为上下文喂给模型（面板上可开关）
-    chat_include_context: bool,
-    /// 手动加入 AI 上下文的元素 id（点选中框右上角的小圆点加入）
+    /// 概要编辑器（Markdown 多行文本）
+    outline_input: Entity<TextareaState>,
+    /// 概要对话的 AI 消息（与工程改稿对话分开：协议不同）
+    outline_msgs: Vec<ChatMsg>,
+    /// AI 整篇重写概要前的快照栈（「撤销 AI 改动」用）
+    outline_undo: Vec<String>,
+    /// 概要对应的 `.md` 路径（从 .md 导入时确定；生成时用于落盘）
+    outline_path: Option<PathBuf>,
+    /// ② 阶段下面「属性 / 控制台」面板折叠起来了（只留标题条，把画布让出来）
+    console_collapsed: bool,
+    /// ② 阶段右侧 AI Chat 面板折叠起来了
+    chat_collapsed: bool,
+    /// 当前窗口宽度（每次 render 刷新）：AI Chat 面板按它的 30%~50% 取宽
+    win_w: f32,
+    /// 弹窗里点了「覆盖并生成 / 另存为新工程」：待办到 render 里做（那边有 Window）
+    /// `Some(unique)`：unique=true 表示文件名冲突时加 -2
+    pending_generate: Option<bool>,
+    /// 手动加入 AI 上下文的元素 id：**只保留最新一个**（再点加入会替换掉旧的）
     chat_ctx_elements: Vec<String>,
+    /// AI Chat 消息列表的滚动句柄：发消息 / 收到回复后滚到底
+    chat_scroll: ScrollHandle,
+    /// 正在等模型回复（面板底部显示「AI 正在思考…」）
+    chat_busy: bool,
+    /// 上一次回复的收尾提示（「✓ AI 已回复 · 128 字」）；发新消息时清空
+    chat_reply_note: SharedString,
     /// 撤销/重做：栈里存的是整份 Deck 快照（deck 很小，整存最简单）
     undo_stack: Vec<Deck>,
     redo_stack: Vec<Deck>,
@@ -252,6 +308,12 @@ impl App {
             InputState::new(window, cx).placeholder("给 AI 发消息…（Enter 发送，Shift+Enter 换行）")
         });
 
+        // 概要模式：Markdown 编辑器（整块撑满，不自动变高）
+        let outline_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("在此写 PPT 概要：每个 # / ## / ### 标题开一页，其下的文字当正文")
+        });
+
         // 底部「选中元素」面板：文本元素的文字（多行，随内容长高）
         let el_text_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -280,10 +342,15 @@ impl App {
                 .placeholder("模型名，如 deepseek-v4.1-flash-1017")
                 .default_value(ai_config.model.clone())
         });
-        let cfg_sys_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("系统提示词（可选）")
-                .default_value(ai_config.system_prompt.clone())
+        let cfg_sys_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("系统提示词（全局，两个阶段都带）")
+        });
+        let cfg_outline_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder("概要提示词（怎么润色 Markdown 概要）")
+        });
+        let cfg_deck_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("工程提示词（怎么按 schema 美化布局 / 颜色 / 样式 / 交互）")
         });
 
         let status: SharedString = status.into();
@@ -417,6 +484,17 @@ impl App {
                 },
             ));
 
+            // 概要编辑器：⌘↩ → 生成演示（Textarea 把 secondary Enter 当「提交」手势抛 PressEnter）
+            subs.push(cx.subscribe_in(
+                &outline_input,
+                window,
+                |this: &mut Self, _state, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { secondary: true, .. } = ev {
+                        this.generate_deck_from_outline(window, cx);
+                    }
+                },
+            ));
+
             // 底部「选中元素」面板：改文本框文字 / 改几何数字
             subs.push(cx.subscribe_in(
                 &el_text_input,
@@ -497,15 +575,25 @@ impl App {
                 last_export: None,
                 pending_style_sync: false,
                 preview_zoom: 0.0,
-                preview_mode: false,
+                stage: Stage::Schema,
                 menu_open: false,
                 dialog_open: false,
                 right_tab: 0,
                 ai_config,
                 chat_msgs: Vec::new(),
                 chat_input,
-                chat_include_context: true,
+                outline_input,
+                outline_msgs: Vec::new(),
+                outline_undo: Vec::new(),
+                outline_path: None,
+                console_collapsed: false,
+                chat_collapsed: false,
+                win_w: 1180.,
+                pending_generate: None,
                 chat_ctx_elements: Vec::new(),
+                chat_scroll: ScrollHandle::new(),
+                chat_busy: false,
+                chat_reply_note: "".into(),
                 undo_stack: Vec::new(),
                 redo_stack: Vec::new(),
                 history_base,
@@ -517,7 +605,10 @@ impl App {
                 cfg_base_input,
                 cfg_key_input,
                 cfg_model_input,
-                cfg_sys_input,
+                pending_clear_key: false,
+                cfg_sys_prompt_input,
+                cfg_outline_prompt_input,
+                cfg_deck_prompt_input,
                 preview_scheme,
                 pending_load_sync: false,
                 preview_gen: 0,
@@ -614,7 +705,7 @@ impl App {
             }
             // 预览页里按 Esc（目录关着时）→ 退出预览；导出件独立打开时没有 IPC，不受影响
             Some("exit-preview") => {
-                if self.preview_mode {
+                if self.in_output() {
                     self.exit_preview(cx);
                 }
                 cx.notify();
@@ -643,23 +734,24 @@ impl App {
     }
 
     /// 把元素加入 AI 上下文（已在则只提示），并在聊天框里留一条 Notice
+    /// 把元素设为 AI 上下文：**只保留最新一个**（旧的自动清掉，不再累积）
     fn add_ctx_element(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.chat_ctx_elements.iter().any(|x| x == &id) {
-            self.chat_msgs.push(ChatMsg {
-                role: ChatRole::Notice,
-                text: format!("已在 AI 上下文中：{id}"),
-            });
-            self.status = format!("{id} 已在 AI 上下文中").into();
-            cx.notify();
-            return;
-        }
         let brief = element_brief(&self.deck, &id);
-        self.chat_ctx_elements.push(id.clone());
+        let changed = keep_only_ctx(&mut self.chat_ctx_elements, &id);
+        let same = !changed;
         self.chat_msgs.push(ChatMsg {
             role: ChatRole::Notice,
-            text: format!("已加入 AI 上下文：{id}（{brief}）"),
+            text: if same {
+                format!("上下文没变：{id}（{brief}）")
+            } else {
+                format!("上下文已切换为：{id}（{brief}）")
+            },
         });
-        self.status = format!("{id} 已加入 AI 上下文").into();
+        self.status = if same {
+            format!("{id} 仍是 AI 上下文").into()
+        } else {
+            format!("AI 上下文：{id}（{brief}）").into()
+        };
         cx.notify();
     }
 
@@ -918,8 +1010,8 @@ impl App {
         self.dirty = true;
         self.push_preview(cx);
         // 正在预览时直接重建预览 HTML，因为 chrome 是写进导出 HTML 的
-        if self.preview_mode {
-            self.preview_mode = false;
+        if self.in_output() {
+            self.stage = Stage::Schema;
             self.enter_preview(cx);
             return;
         }
@@ -1328,7 +1420,7 @@ impl App {
 
     /// `run_js=false`：只重建 DOM，不重跑工程脚本（避免拖拽回写时自激）
     fn push_preview_inner(&mut self, run_js: bool, cx: &mut Context<Self>) {
-        if self.preview_mode {
+        if self.in_output() {
             return; // 预览模式下 WebView 装的是导出 HTML，没有 window.__ide
         }
         let html = match self.deck.slides.get(self.current) {
@@ -1594,14 +1686,24 @@ impl App {
         cx.notify();
     }
 
-    /// 预览 WebView 显隐（弹窗/浮层期间要先隐藏：原生子视图会盖住 GPUI 内容）
+    /// 当前在概要阶段？
+    fn is_outline(&self) -> bool {
+        self.stage == Stage::Outline
+    }
+
+    /// 当前在预览导出阶段？
+    fn in_output(&self) -> bool {
+        self.stage == Stage::Output
+    }
+
+    /// **WebView 显隐的唯一入口**：原生子视图会在非工程阶段或浮层期间盖住 GPUI 内容。
     ///
-    /// 真正的显隐由「请求值 ∧ 没有浮层」决定：浮层（下拉菜单 / 弹窗）还开着时，
-    /// 即使有人请求显示也保持隐藏，免得浮层被 WebView 突然盖掉。
-    fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let visible = visible && !self.menu_open && !self.dialog_open;
+    /// `want = 在工程/输出阶段 ∧ 没有菜单/弹窗盖在上面`。
+    /// 任何想改显隐的调用点只改 flag，然后调这个函数，不自己算。
+    fn sync_webview(&mut self, cx: &mut Context<Self>) {
+        let want = self.stage != Stage::Outline && !self.menu_open && !self.dialog_open;
         self.webview.update(cx, |view, _| {
-            if visible {
+            if want {
                 view.show();
             } else {
                 view.hide();
@@ -1612,13 +1714,13 @@ impl App {
     /// 下拉菜单展开/收起：展开期间隐藏 WebView（否则菜单右侧会被 WebView 盖掉）
     fn set_menu_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.menu_open = open;
-        self.set_preview_visible(!open, cx);
+        self.sync_webview(cx);
     }
 
     /// 弹窗打开/关闭：打开期间隐藏 WebView
     fn set_dialog_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.dialog_open = open;
-        self.set_preview_visible(!open, cx);
+        self.sync_webview(cx);
     }
 
     /// 把一份完整 HTML 装进 WebView（临时文件 + file:// 加载；data: URL 太长不可靠）
@@ -1640,7 +1742,7 @@ impl App {
 
     /// 进入「预览」：装导出 HTML 本体（含 chrome / 翻页 / 目录 / 主题），从当前页开始
     fn enter_preview(&mut self, cx: &mut Context<Self>) {
-        if self.preview_mode {
+        if self.in_output() {
             return;
         }
         // 先把待写的改动落盘意识保留（不自动保存），只切视图
@@ -1653,10 +1755,10 @@ impl App {
         let html = render::export_document_with_scheme(&self.deck, &mode, false);
         let anchor = format!("#{}", self.current + 1);
         self.load_html_into_webview(&html, &anchor, cx);
-        self.preview_mode = true;
-        self.set_preview_visible(true, cx); // 菜单/弹窗还开着时会被摁住，关掉后再恢复
+        self.stage = Stage::Output;
+        self.sync_webview(cx); // 菜单/弹窗还开着时会被摁住，关掉后再恢复
         self.status = format!(
-            "预览中（与导出 HTML 一致）· 共 {} 页 · 点左上角「退出预览」/ Esc / ⌘⇧P 返回",
+            "预览中（与导出 HTML 一致）· 共 {} 页 · 点「← 返回编辑」/ Esc / ⌘⇧P 返回",
             self.deck.slides.len()
         )
         .into();
@@ -1665,31 +1767,34 @@ impl App {
 
     /// 退出「预览」：把编辑预览壳装回去（`ready` IPC 回来后会重新推当前页）
     fn exit_preview(&mut self, cx: &mut Context<Self>) {
-        if !self.preview_mode {
+        if !self.in_output() {
             return;
         }
         let shell = render::preview_shell_with_scheme(&self.deck, self.current, &self.preview_scheme);
         self.load_html_into_webview(&shell, "", cx);
-        self.preview_mode = false;
-        self.set_preview_visible(true, cx);
+        self.stage = Stage::Schema;
+        self.sync_webview(cx);
         self.status = "已退出预览".into();
         cx.notify();
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        if self.preview_mode {
+        if self.in_output() {
             self.exit_preview(cx);
         } else {
             self.enter_preview(cx);
         }
     }
 
-    /// 预览模式：WebView 里就是导出 HTML，占满窗口；只有顶部一条「退出预览」
-    fn render_preview_mode(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// ③ 预览导出阶段的 body：WebView 里就是导出 HTML 本体
+    ///
+    /// 顶条：`← 返回编辑` ｜ 目标文件 ｜ 放映界面 ⚙ ｜ 导出 HTML…
+    fn render_output_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, _, html_default) = self.deck_siblings();
+        let target = self.last_export.clone().unwrap_or(html_default);
         v_flex()
-            .id("preview-mode")
+            .id("stage-output")
             .size_full()
-            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
             .child(
                 h_flex()
                     .w_full()
@@ -1702,14 +1807,17 @@ impl App {
                     .border_color(cx.theme().border)
                     .child(
                         Button::new("exit-preview")
-                            .primary()
-                            .label("← 退出预览")
+                            .small()
+                            .label("← 返回编辑")
                             .on_click(cx.listener(|this, _, _, cx| this.exit_preview(cx))),
                     )
                     .child(
-                        Label::new("预览 = 导出的 HTML 本体（与 ⌘E 导出件完全一致）· ⌘⇧P 返回")
-                            .text_xs(),
-                    ),
+                        Label::new(format!("目标：{}", target.display()))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1())
+                    .child(self.render_chrome_button(cx)),
             )
             .child(self.render_preview_slot(cx))
     }
@@ -1786,7 +1894,38 @@ impl App {
         self.js_input.update(cx, |s, cx| s.set_value(js, window, cx));
     }
 
+    /// ⌘S：**按当前阶段保存对应产物**
+    ///
+    /// ① 概要 → 写 `<同名>.md`；② 工程 → 写 `.hppt.json`；③ 输出 → 导出 `.html`。
     fn save(&mut self, cx: &mut Context<Self>) {
+        match self.stage {
+            Stage::Outline => self.save_outline_md(cx),
+            Stage::Schema => self.save_deck(cx),
+            Stage::Output => self.save_export_default(cx),
+        }
+    }
+
+    /// ① 保存概要：`<同名>.md`
+    fn save_outline_md(&mut self, cx: &mut Context<Self>) {
+        let md = self.outline_text(cx);
+        if md.trim().is_empty() {
+            self.status = "概要为空，没什么可保存的".into();
+            cx.notify();
+            return;
+        }
+        let (md_path, _, _) = self.deck_siblings();
+        match store::save_text_to(&md, &md_path) {
+            Ok(p) => {
+                self.outline_path = Some(md_path.clone());
+                self.status = format!("已保存概要 → {}", p.display()).into();
+            }
+            Err(e) => self.status = format!("概要保存失败：{e}").into(),
+        }
+        cx.notify();
+    }
+
+    /// ② 保存工程：`<同名>.hppt.json`
+    fn save_deck(&mut self, cx: &mut Context<Self>) {
         let errs = model::validate(&self.deck);
         if !errs.is_empty() {
             self.status = format!("保存失败：{}", errs.join("；")).into();
@@ -1801,6 +1940,26 @@ impl App {
             Err(e) => self.status = format!("保存失败：{e}").into(),
         }
         cx.notify();
+    }
+
+    /// ③ 导出（⌘S）：直接写到 `<同名>.html`，不弹对话框
+    fn save_export_default(&mut self, cx: &mut Context<Self>) {
+        let errs = model::validate(&self.deck);
+        if !errs.is_empty() {
+            self.status = format!("导出失败：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+        let (_, _, html_path) = self.deck_siblings();
+        let dir = html_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".into());
+        let name = html_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "deck.html".into());
+        self.do_export(dir, name, cx);
     }
 
     /// 弹「选目录 + 改文件名」对话框：导出 HTML 或另存为工程文件
@@ -2012,6 +2171,611 @@ impl App {
         cx.notify();
     }
 
+    // ───────────────────── 概要模式（新建 PPT 概要） ─────────────────────
+
+    /// 概要编辑器当前内容
+    fn outline_text(&self, cx: &mut Context<Self>) -> String {
+        self.outline_input.read(cx).value().to_string()
+    }
+
+    /// 切换阶段（阶段条 / ⌘1⌘2⌘3 / 视图菜单都走它）：副作用全部在这里收口
+    fn set_stage(&mut self, stage: Stage, window: &mut Window, cx: &mut Context<Self>) {
+        if stage == self.stage {
+            return;
+        }
+        match stage {
+            Stage::Outline => {
+                // ③ → ①：先把编辑壳装回 WebView（离开概要时还要 push_preview）
+                if self.in_output() {
+                    self.exit_preview(cx);
+                }
+                self.enter_outline_readback(window, cx);
+            }
+            Stage::Schema => {
+                if self.is_outline() {
+                    self.leave_outline_mode(cx);
+                } else if self.in_output() {
+                    self.exit_preview(cx);
+                }
+            }
+            Stage::Output => {
+                if self.is_outline() {
+                    self.leave_outline_mode(cx);
+                }
+                self.enter_preview(cx);
+            }
+        }
+    }
+
+    /// 把概要文本写进编辑器 **并** 同步 `deck.outline`（两处永远是同一份，避免误标脏）
+    fn set_outline_editor(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.deck.outline = text.clone();
+        self.outline_input
+            .update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+
+    /// 编辑器 → `deck.outline`：render 里每帧比对（历史栈自带 300ms 合并，不必再加防抖）。
+    fn sync_outline_to_deck(&mut self, cx: &mut Context<Self>) {
+        if !self.is_outline() {
+            return;
+        }
+        let text = self.outline_input.read(cx).value().to_string();
+        if text != self.deck.outline {
+            self.deck.outline = text;
+            self.dirty = true;
+        }
+    }
+
+    /// 回读概要：`deck.outline`（非空）→ 同名 `.md`（存在且 deck.outline 为空）→ `outline_from_deck`。
+    /// **不动 slides**；回读后若与当前幻灯片对不上，体检行会提示「不同步」。
+    fn enter_outline_readback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_output() {
+            self.exit_preview(cx);
+        }
+        self.stage = Stage::Outline;
+        self.outline_msgs.clear();
+        self.outline_undo.clear();
+        let sibling_md = self.deck_siblings().0;
+        let (text, from) = if !self.deck.outline.trim().is_empty() {
+            (self.deck.outline.clone(), "deck.outline")
+        } else if let Ok(t) = std::fs::read_to_string(&sibling_md) {
+            if t.trim().is_empty() {
+                (model::outline_from_deck(&self.deck), "从幻灯片反推")
+            } else {
+                (t, "同名 .md")
+            }
+        } else {
+            (model::outline_from_deck(&self.deck), "从幻灯片反推")
+        };
+        self.set_outline_editor(text, window, cx);
+        self.sync_webview(cx);
+        let st = model::outline_stats(&self.outline_text(cx));
+        self.status = format!(
+            "概要（{}）：{} 页 · 左写 Markdown，右让 AI 改 · 生成演示 ⌘↩",
+            from,
+            st.pages
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 新建 PPT 概要：进入概要阶段（左 Markdown 编辑器 + 右 AI 对话），预填 3 页骨架
+    fn new_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_output() {
+            self.exit_preview(cx);
+        }
+        self.stage = Stage::Outline;
+        self.outline_path = None;
+        self.outline_msgs.clear();
+        self.outline_undo.clear();
+        let tpl = model::outline_template().to_string();
+        self.set_outline_editor(tpl, window, cx);
+        // 原生 WebView 是子视图，会盖住概要界面
+        self.sync_webview(cx);
+        let st = model::outline_stats(&self.outline_text(cx));
+        self.status = format!(
+            "新建概要：{} 页 · 左写 Markdown，右让 AI 改 · 生成演示 ⌘↩",
+            st.pages
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 阶段① 的概要文本与当前幻灯片是否同步（页数 + 每页标题都对得上）
+    fn outline_matches_deck(&self, md: &str) -> bool {
+        let titles: Vec<String> = model::slides_from_markdown(md)
+            .into_iter()
+            .map(|s| s.short_title_max(40))
+            .collect();
+        if titles.len() != self.deck.slides.len() {
+            return false;
+        }
+        titles
+            .iter()
+            .zip(self.deck.slides.iter())
+            .all(|(a, b)| *a == b.short_title_max(40))
+    }
+
+    /// 退出概要阶段，回到工程（拖拽编辑）视图
+    fn leave_outline_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.is_outline() {
+            return;
+        }
+        self.stage = Stage::Schema;
+        self.sync_webview(cx);
+        // 概要阶段期间预览被隐藏，回来时拊一下当前页
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 概要模式里「导入 .md…」：读文件到编辑器（不直接生成工程）
+    fn import_outline_md(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入 Markdown 到大纲编辑器".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |app, window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    if let Some(p) = paths.into_iter().next() {
+                        if model::is_markdown_file(&p) {
+                            app.load_outline_md(p, window, cx);
+                        } else {
+                            let name = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            app.status =
+                                format!("只能导入 .md / .markdown / .txt（选到了 {name}）").into();
+                            cx.notify();
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_outline_md(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let n = model::outline_heading_count(&text);
+                self.set_outline_editor(text, window, cx);
+                self.outline_undo.clear();
+                self.outline_path = Some(path.clone());
+                self.status = format!("已载入概要 {}（{n} 页）", path.display()).into();
+                cx.notify();
+            }
+            Err(e) => {
+                self.status = format!("读取 {} 失败：{e}", path.display()).into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 「撤销 AI 改动」：弹回上一条快照
+    fn outline_undo_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.outline_undo.pop() {
+            Some(prev) => {
+                self.set_outline_editor(prev, window, cx);
+                self.status = "已撤销 AI 改动".into();
+            }
+            None => self.status = "没有可撤销的 AI 改动".into(),
+        }
+        cx.notify();
+    }
+
+    /// 同名三件套（`.md` / `.hppt.json` / `.html`）：都在 `deck_path` 的父目录下
+    ///
+    /// 取名顺序：显式导入过的 `.md` → `deck.outline` 的第一个标题 → 当前工程文件名
+    /// （直接打开 `decks/deck.hppt.json` 时就是 `deck.md` / `deck.hppt.json` / `deck.html`）。
+    fn deck_siblings(&self) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = self
+            .deck_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(md) = self.outline_path.clone() {
+            let stem = md
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let stem = stem
+                .trim_end_matches(".md")
+                .trim_end_matches(".markdown")
+                .trim_end_matches(".txt")
+                .to_string();
+            return (
+                md.clone(),
+                md.with_file_name(format!("{stem}.hppt.json")),
+                md.with_file_name(format!("{stem}.html")),
+            );
+        }
+        if let Some(title) = model::outline_first_title(&self.deck.outline) {
+            let slug = outline_slug(&title);
+            return (
+                dir.join(format!("{slug}.md")),
+                dir.join(format!("{slug}.hppt.json")),
+                dir.join(format!("{slug}.html")),
+            );
+        }
+        // 兜底：跟着工程文件名走
+        let stem = self
+            .deck_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "deck.hppt.json".into());
+        let stem = stem.trim_end_matches(".hppt.json").to_string();
+        (
+            dir.join(format!("{stem}.md")),
+            self.deck_path.clone(),
+            dir.join(format!("{stem}.html")),
+        )
+    }
+
+    /// 生成演示（① → ②）：Markdown 概要 → 工程 schema
+    ///
+    /// 守卫：0 页不放行；当前工程有未保存改动时先弹「覆盖 / 另存为新工程 / 取消」。
+    fn generate_deck_from_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let md = self.outline_text(cx);
+        let slides = model::slides_from_markdown(&md);
+        if slides.is_empty() {
+            self.status = "没找到标题（需要 # / ## / ### 开头）".into();
+            cx.notify();
+            return;
+        }
+        // 有手工改动（dirty）且已有幻灯片 → 先问一句，避免把排版冲掉
+        if self.dirty && !self.deck.slides.is_empty() {
+            self.confirm_regenerate_dialog(window, cx);
+            return;
+        }
+        self.generate_deck_now(window, cx, false);
+    }
+
+    /// 覆盖冲突弹窗：覆盖并生成 / 另存为新工程 / 取消
+    fn confirm_regenerate_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_dialog_open(true, cx);
+        let app = cx.entity();
+        let app_close = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let app = app.clone();
+            let close = app_close.clone();
+            dialog
+                .on_close({
+                    let close = close.clone();
+                    move |_, _window, cx| {
+                        let a = close.clone();
+                        a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                    }
+                })
+                .title("当前工程有未保存的手工改动")
+                .w(px(460.))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("重新生成会用手头的概要覆盖幻灯片，手工调过的位置/样式会丢失。").text_sm())
+                        .child(
+                            Label::new("想保留当前工程就选「另存为新工程」（文件名冲突时自动加 -2、-3）。")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("regen-cancel")
+                                .outline()
+                                .label("取消")
+                                .on_click({
+                                    let close = close.clone();
+                                    move |_, window, cx: &mut gpui_kit::App| {
+                                        window.close_dialog(cx);
+                                        close.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("regen-new-file")
+                                .outline()
+                                .label("另存为新工程")
+                                .on_click({
+                                    let app = app.clone();
+                                    let close = close.clone();
+                                    move |_, window, cx: &mut gpui_kit::App| {
+                                        window.close_dialog(cx);
+                                        close.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                                        app.update(cx, |app, cx| {
+                                            app.pending_generate = Some(true);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("regen-overwrite")
+                                .primary()
+                                .label("覆盖并生成")
+                                .on_click({
+                                    let app = app.clone();
+                                    let close = close.clone();
+                                    move |_, window, cx: &mut gpui_kit::App| {
+                                        window.close_dialog(cx);
+                                        close.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                                        app.update(cx, |app, cx| {
+                                            app.pending_generate = Some(false);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 真正生成：写 `<slug>.md` + `<slug>.hppt.json`，切到 ② 工程阶段
+    ///
+    /// `unique=true` 时文件名冲突自动追加 `-2`、`-3`（「另存为新工程」）。
+    fn generate_deck_now(&mut self, window: &mut Window, cx: &mut Context<Self>, unique: bool) {
+        let md = self.outline_text(cx);
+        let slides = model::slides_from_markdown(&md);
+        if slides.is_empty() {
+            self.status = "没找到标题（需要 # / ## / ### 开头）".into();
+            cx.notify();
+            return;
+        }
+        let n = slides.len();
+        let slug = outline_slug(model::outline_first_title(&md).as_deref().unwrap_or("演示"));
+        let (md_path0, _, _) = self.deck_siblings();
+        let mut md_path = md_path0;
+        if unique {
+            md_path = unique_path(&md_path);
+        }
+        let stem = md_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| slug.clone());
+        let stem = stem
+            .trim_end_matches(".md")
+            .trim_end_matches(".markdown")
+            .trim_end_matches(".txt")
+            .to_string();
+        let deck_path = md_path.with_file_name(format!("{stem}.hppt.json"));
+
+        let deck = Deck {
+            meta: model::Meta {
+                title: model::outline_first_title(&md).unwrap_or_else(|| slug.clone()),
+                ..Default::default()
+            },
+            outline: md.clone(),
+            slides,
+            ..Default::default()
+        };
+        let errs = model::validate(&deck);
+        if !errs.is_empty() {
+            self.status = format!("生成的工程没通过校验：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+        // 概要落盘（.md）+ 工程落盘（.hppt.json）
+        if let Err(e) = store::save_text_to(&md, &md_path) {
+            self.status = format!("概要保存失败：{e}").into();
+            cx.notify();
+            return;
+        }
+        match store::save_deck_to(&deck, &deck_path) {
+            Ok(p) => {
+                // 工程保存了就不再标脏
+                self.deck = deck;
+                self.deck_path = p.clone();
+                self.current = 0;
+                self.selected = None;
+                self.preview_scheme = self.deck.default_scheme();
+                self.dirty = false;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.history_base = self.deck.clone();
+                self.outline_path = Some(md_path.clone());
+                self.status = format!("已生成 {n} 页演示 → {}（概要 {md}）", p.display(), md = md_path.display()).into();
+                self.stage = Stage::Schema;
+                self.sync_webview(cx);
+                self.sync_all_inputs(window, cx);
+                self.push_preview(cx);
+            }
+            Err(e) => self.status = format!("工程保存失败：{e}").into(),
+        }
+        cx.notify();
+    }
+
+    /// ① 概要阶段的 body：左 Markdown 编辑器 + 右 AI Chat
+    fn render_outline_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let n_pages = model::outline_heading_count(&self.outline_text(cx));
+        let (chat_default, chat_max) = self.chat_panel_width();
+        v_flex()
+            .id("stage-outline")
+            .size_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Label::new("Markdown 概要").text_sm())
+                    .child(
+                        Label::new(format!("{n_pages} 页 · 每个 # / ## / ### 标题开一页"))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("outline-import")
+                            .outline()
+                            .small()
+                            .label("导入 .md…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_outline_md(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("outline-undo-ai")
+                            .outline()
+                            .small()
+                            .label("撤销 AI 改动")
+                            .disabled(self.outline_undo.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.outline_undo_ai(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("outline-back")
+                            .ghost()
+                            .small()
+                            .label("← 返回工程")
+                            .on_click(cx.listener(|this, _, _, cx| this.leave_outline_mode(cx))),
+                    )
+            )
+            .child(
+                h_resizable("outline-root")
+                    .child(
+                        resizable_panel()
+                            .size(px(640.))
+                            .size_range(px(320.)..px(1600.))
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .min_h_0()
+                                    .p_2()
+                                    .gap_1()
+                                    .bg(cx.theme().background)
+                                    .child(
+                                        Label::new("Markdown 概要（AI 会整篇重写这里的内容）")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(
+                                                Textarea::new(&self.outline_input)
+                                                    .h(relative(1.))
+                                                    .w_full(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(chat_default))
+                            .size_range(px(240.)..px(chat_max))
+                            .fixed()
+                            .child(self.render_chat(cx)),
+                    ),
+            )
+            .child(self.render_outline_stats_bar(cx))
+    }
+
+    /// ① 底部「概要体检」一行：页数 / 要点数 / 告警 + 与幻灯片是否同步
+    fn render_outline_stats_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.outline_text(cx);
+        let st = model::outline_stats(&text);
+        let in_sync = self.outline_matches_deck(&text);
+        let warn = st.warnings.first().cloned().unwrap_or_default();
+        h_flex()
+            .id("outline-stats")
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().secondary)
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("outline-stats")
+                    .ghost()
+                    .small()
+                    .label(format!("概要体检：{} 页 · {} 要点", st.pages, st.bullets))
+                    .tooltip("点一下把体检结果写进状态栏（含提示）")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let text = this.outline_text(cx);
+                        let st = model::outline_stats(&text);
+                        let sync = if this.outline_matches_deck(&text) {
+                            "概要与当前幻灯片一致"
+                        } else {
+                            "概要与当前幻灯片不同步，需要点「生成演示」"
+                        };
+                        let extra = if st.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；{}", st.warnings.join("；"))
+                        };
+                        this.status = format!(
+                            "概要体检：{} 页 · {} 要点 · {sync}{extra}",
+                            st.pages, st.bullets
+                        )
+                        .into();
+                        cx.notify();
+                    })),
+            )
+            .when(!warn.is_empty(), |d| {
+                d.child(
+                    Button::new("outline-warning")
+                        .ghost()
+                        .small()
+                        .label(format!("⚠ {warn}"))
+                        .text_color(cx.theme().warning)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let text = this.outline_text(cx);
+                            let st = model::outline_stats(&text);
+                            this.status = format!(
+                                "概要里要修的地方：{}{}",
+                                st.warnings.join("；"),
+                                if st.warnings.is_empty() { "（没有）" } else { "" }
+                            )
+                            .into();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!in_sync, |d| {
+                d.child(
+                    Button::new("outline-sync")
+                        .ghost()
+                        .small()
+                        .label("⚠ 概要与当前幻灯片不同步，点「生成演示」才会生效")
+                        .text_color(cx.theme().warning)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.generate_deck_from_outline(window, cx)
+                        })),
+                )
+            })
+            .when(in_sync && warn.is_empty(), |d| {
+                d.child(
+                    Button::new("outline-sync")
+                        .ghost()
+                        .small()
+                        .label("✓ 与当前幻灯片一致")
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status = "概要与当前幻灯片一致：可以直接去 ② 工程继续调排版".into();
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
     fn show_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_dialog_open(true, cx);
         let app = cx.entity();
@@ -2028,7 +2792,10 @@ impl App {
                 .child(
                     v_flex()
                         .gap_1()
+                        .child(Label::new("⌘1 / ⌘2 / ⌘3  切换阶段：概要 / 工程 / 预览导出").text_sm())
                         .child(Label::new("⌘N  新建文稿").text_sm())
+                        .child(Label::new("⌘⇧N  新建 PPT 概要（进入 ① 概要）").text_sm())
+                        .child(Label::new("⌘↩  按当前阶段推进：生成演示 / 预览导出").text_sm())
                         .child(Label::new("⌘O  打开工程文件").text_sm())
                         .child(Label::new("⌘S  保存").text_sm())
                         .child(Label::new("⇧⌘S  另存为").text_sm())
@@ -2075,8 +2842,7 @@ impl App {
                             ))
                             .text_xs(),
                         )
-                        .child(Label::new("HTML 幻灯片编辑器 · 设计模式 + 单文件 HTML 导出").text_xs())
-                        .child(Label::new("工程文件：*.hppt.json（JSON 即真相，可 diff / 进 git）").text_xs()),
+                        .child(Label::new("HTML 幻灯片编辑器 · 设计模式 + 单文件 HTML 导出").text_xs()),
                 )
                 .footer(
                     h_flex().w_full().justify_end().child(
@@ -2207,20 +2973,57 @@ impl App {
     // ───────────────────── 界面 ─────────────────────
 
     /// 顶部菜单栏：文件 / 视图 / 帮助
+    /// 「放映界面 ⚙」下拉按钮（唯一入口：`③ 预览导出` 顶条）。
+    /// 它只影响预览/导出那层的 chrome（进度条、圆点、页码、翻页按钮、目录、提示条）。
+    fn render_chrome_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ch = self.deck.chrome.clone();
+        let app = cx.entity();
+        let open_app = cx.entity();
+        Button::new("chrome-config")
+            .outline()
+            .small()
+            .icon(IconName::Settings)
+            .label("放映界面")
+            .tooltip("放映界面（预览/导出时的进度条、圆点、页码…）")
+            .text_color(cx.theme().foreground)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let mut menu = menu.item(PopupMenuItem::label("放映界面（六项默认全开）"));
+                for (key, text, on) in [
+                    ("progress", "顶部进度条", ch.progress),
+                    ("dots", "底部翻页圆点", ch.dots),
+                    ("counter", "右下角页码", ch.counter),
+                    ("nav", "翻页按钮", ch.nav),
+                    ("outline", "目录按钮", ch.outline),
+                    ("hint", "快捷键提示条", ch.hint),
+                ] {
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(text)
+                            .checked(on)
+                            .on_click(move |_, _, cx| {
+                                app.update(cx, |app, cx| app.toggle_chrome(key, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .on_open_change(move |open, _, cx| {
+                open_app.update(cx, |app, cx| app.set_menu_open(*open, cx));
+            })
+    }
+
     fn render_menubar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let file = self
-            .deck_path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名".into());
         let zoom = self.preview_zoom;
         let ratio = self.deck.ratio_label();
-        let in_preview = self.preview_mode;
+        let in_preview = self.in_output();
+        let stage = self.stage;
         let cur_scheme = self.preview_scheme.clone();
         let scheme_list = self.deck.scheme_list();
         let at_first = self.current == 0;
         let at_last = self.current + 1 >= self.deck.slides.len();
         let only_one = self.deck.slides.len() <= 1;
+        // 页面类操作只在 ② 工程阶段可用（概括 / 预览阶段菜单项置灰）
+        let page_ops_off = self.stage != Stage::Schema;
 
         // 方案列表项（视图菜单里：勾选 = 当前方案，也就是 theme.mode）
         let scheme_entries: Vec<(String, bool, String)> = scheme_list
@@ -2231,10 +3034,7 @@ impl App {
         // 菜单展开/收起时通知 App：展开期间要藏起原生 WebView，否则它会盖住菜单浮层
         let open_app_file = cx.entity();
         let open_app_view = cx.entity();
-        let open_app_help = cx.entity();
         let open_app_config = cx.entity();
-        let app_for_chrome = cx.entity();
-        let chrome_now = self.deck.chrome.clone();
 
         h_flex()
             .w_full()
@@ -2251,16 +3051,17 @@ impl App {
                     .label("文件")
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                         menu.menu("新建文稿", Box::new(NewDeck))
+                            .menu("新建 PPT 概要…", Box::new(NewOutline))
                             .menu("打开…", Box::new(OpenDeck))
                             .separator()
                             .menu("保存", Box::new(SaveDeck))
                             .menu("另存为…", Box::new(SaveDeckAs))
                             .separator()
-                            .menu_with_disabled("新建页", Box::new(NewSlide), false)
-                            .menu_with_disabled("删除页", Box::new(DeleteSlide), only_one)
+                            .menu_with_disabled("新建页", Box::new(NewSlide), page_ops_off)
+                            .menu_with_disabled("删除页", Box::new(DeleteSlide), page_ops_off || only_one)
                             .separator()
-                            .menu_with_disabled("上一页", Box::new(PrevSlide), at_first)
-                            .menu_with_disabled("下一页", Box::new(NextSlide), at_last)
+                            .menu_with_disabled("上一页", Box::new(PrevSlide), page_ops_off || at_first)
+                            .menu_with_disabled("下一页", Box::new(NextSlide), page_ops_off || at_last)
                             .separator()
                             .menu("导入 Markdown 大纲…", Box::new(ImportMarkdown))
                             .separator()
@@ -2277,15 +3078,20 @@ impl App {
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                         let entries = scheme_entries.clone();
                         let app0 = app_for_menu.clone();
+                        let canvas_off = stage != Stage::Schema;
                         let mut menu = menu
+                            .menu_with_check("① 概要", stage == Stage::Outline, Box::new(StageOutline))
+                            .menu_with_check("② 工程（拖拽编辑）", stage == Stage::Schema, Box::new(StageSchema))
+                            .menu_with_check("③ 预览导出", stage == Stage::Output, Box::new(StagePreview))
+                            .separator()
                             .menu_with_check("预览放映（导出效果）", in_preview, Box::new(TogglePreview))
                             .separator()
-                            .menu_with_check("画布 16:9（1280×720）", ratio == "16:9", Box::new(Ratio169))
-                            .menu_with_check("画布 4:3（1024×768）", ratio == "4:3", Box::new(Ratio43))
+                            .item(PopupMenuItem::new("画布 16:9（1280×720）").checked(ratio == "16:9").disabled(canvas_off).action(Box::new(Ratio169)))
+                            .item(PopupMenuItem::new("画布 4:3（1024×768）").checked(ratio == "4:3").disabled(canvas_off).action(Box::new(Ratio43)))
                             .separator()
-                            .menu_with_check("适应窗口", zoom == 0.0, Box::new(ZoomFit))
-                            .menu_with_check("100%", (zoom - 1.0).abs() < 0.01, Box::new(Zoom100))
-                            .menu_with_check("150%", (zoom - 1.5).abs() < 0.01, Box::new(Zoom150))
+                            .item(PopupMenuItem::new("适应窗口").checked(zoom == 0.0).disabled(canvas_off).action(Box::new(ZoomFit)))
+                            .item(PopupMenuItem::new("100%").checked((zoom - 1.0).abs() < 0.01).disabled(canvas_off).action(Box::new(Zoom100)))
+                            .item(PopupMenuItem::new("150%").checked((zoom - 1.5).abs() < 0.01).disabled(canvas_off).action(Box::new(Zoom150)))
                             .separator()
                             .item(PopupMenuItem::label("外观方案"));
                         for (id, checked, text) in entries {
@@ -2294,24 +3100,6 @@ impl App {
                             menu = menu.item(
                                 PopupMenuItem::new(text).checked(checked).on_click(move |_, _, cx| {
                                     app.update(cx, |app, cx| app.set_scheme(&sid, cx));
-                                }),
-                            );
-                        }
-                        // 放映界面（预览/导出里那几个 chrome 开关）
-                        let ch = chrome_now.clone();
-                        menu = menu.separator().item(PopupMenuItem::label("放映界面"));
-                        for (key, text, on) in [
-                            ("progress", "顶部进度条", ch.progress),
-                            ("dots", "底部翻页圆点", ch.dots),
-                            ("counter", "右下角页码", ch.counter),
-                            ("nav", "翻页按钮", ch.nav),
-                            ("outline", "目录按钮", ch.outline),
-                            ("hint", "快捷键提示条", ch.hint),
-                        ] {
-                            let app = app_for_chrome.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(text).checked(on).on_click(move |_, _, cx| {
-                                    app.update(cx, |app, cx| app.toggle_chrome(key, cx));
                                 }),
                             );
                         }
@@ -2331,30 +3119,15 @@ impl App {
                                 window.dispatch_action(Box::new(ModelConfig), cx);
                             }),
                         )
+                        .item(
+                            PopupMenuItem::new("提示词配置…").on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(PromptConfig), cx);
+                            }),
+                        )
                     })
                     .on_open_change(move |open, _, cx| {
                         open_app_config.update(cx, |app, cx| app.set_menu_open(*open, cx));
                     }),
-            )
-            .child(
-                Button::new("menu-help")
-                    .ghost()
-                    .label("帮助")
-                    .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| {
-                        menu.menu("快捷键", Box::new(Shortcuts))
-                            .menu("关于 my-hppt-ide", Box::new(About))
-                    })
-                    .on_open_change(move |open, _, cx| {
-                        open_app_help.update(cx, |app, cx| app.set_menu_open(*open, cx));
-                    }),
-            )
-            .child(div().flex_1())
-            .child(
-                Label::new(format!(
-                    "{file}{}",
-                    if self.dirty { " · 未保存" } else { "" }
-                ))
-                .text_xs(),
             )
     }
 
@@ -2407,16 +3180,25 @@ impl App {
     }
 
     /// 顶部「配置 → 大模型配置…」弹窗：接口地址 / API Key / 模型 / 系统提示词
+    /// 「配置 → 大模型配置…」：接口地址 / API Key / 模型（提示词在「提示词配置…」里）
     fn ai_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.ai_config.clone();
         self.cfg_base_input
             .update(cx, |i, cx| i.set_value(cfg.base_url.clone(), window, cx));
-        self.cfg_key_input
-            .update(cx, |i, cx| i.set_value(cfg.api_key.clone(), window, cx));
+        // API Key **绝不**回填到输入框：界面只显示打码串，真 Key 复制不出来。
+        // 输入框留空 = 保持现有 Key；输入新值 = 覆盖。
+        let key_mask = store::mask_secret(&cfg.api_key);
+        let key_placeholder = if cfg.api_key.trim().is_empty() {
+            "粘贴 API Key（保存后不回显、也无法复制出来）".to_string()
+        } else {
+            format!("已保存 {key_mask} · 留空保持不变，粘贴新 Key 即覆盖")
+        };
+        self.cfg_key_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.set_placeholder(key_placeholder.clone(), window, cx);
+        });
         self.cfg_model_input
             .update(cx, |i, cx| i.set_value(cfg.model.clone(), window, cx));
-        self.cfg_sys_input
-            .update(cx, |i, cx| i.set_value(cfg.system_prompt.clone(), window, cx));
 
         self.set_dialog_open(true, cx);
         let app_save = cx.entity();
@@ -2424,11 +3206,10 @@ impl App {
         let base = self.cfg_base_input.clone();
         let key = self.cfg_key_input.clone();
         let model = self.cfg_model_input.clone();
-        let sys = self.cfg_sys_input.clone();
 
-        window.open_dialog(cx, move |dialog, _, cxx| {
-            let (b, k, m, s) = (base.clone(), key.clone(), model.clone(), sys.clone());
-            let (b2, k2, m2, s2) = (base.clone(), key.clone(), model.clone(), sys.clone());
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (b, k, m) = (base.clone(), key.clone(), model.clone());
+            let (b2, k2, m2) = (base.clone(), key.clone(), model.clone());
             let app_save = app_save.clone();
             let app_cancel = app_cancel.clone();
             let app_close = app_save.clone();
@@ -2445,17 +3226,35 @@ impl App {
                         .gap_2()
                         .child(Label::new("接口地址（OpenAI 兼容，自动拼 /chat/completions）").text_xs())
                         .child(Input::new(&b))
-                        .child(Label::new("API Key").text_xs())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(Label::new("API Key").text_xs())
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("cfg-clear-key")
+                                        .ghost()
+                                        .small()
+                                        .label("清除已保存的 Key")
+                                        .on_click({
+                                            let app = app_save.clone();
+                                            move |_, window, cx: &mut gpui_kit::App| {
+                                                window.close_dialog(cx);
+                                                let a = app.clone();
+                                                a.update(cx, |app, cx| {
+                                                    app.pending_clear_key = true;
+                                                    app.set_dialog_open(false, cx);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
                         .child(Input::new(&k))
                         .child(Label::new("模型").text_xs())
-                        .child(Input::new(&m))
-                        .child(Label::new("系统提示词").text_xs())
-                        .child(Input::new(&s))
-                        .child(
-                            Label::new(format!("存到 {}", store::config_path().display()))
-                                .text_xs()
-                                .text_color(cxx.theme().muted_foreground),
-                        ),
+                        .child(Input::new(&m)),
                 )
                 .footer(
                     h_flex()
@@ -2480,16 +3279,22 @@ impl App {
                                 .primary()
                                 .label("保存")
                                 .on_click(move |_, window, cx: &mut gpui_kit::App| {
-                                    let cfg = store::AiConfig {
-                                        base_url: b2.read(cx).value().trim().to_string(),
-                                        api_key: k2.read(cx).value().trim().to_string(),
-                                        model: m2.read(cx).value().trim().to_string(),
-                                        system_prompt: s2.read(cx).value().to_string(),
-                                    };
                                     window.close_dialog(cx);
+                                    let (base_url, typed_key, model) = (
+                                        b2.read(cx).value().trim().to_string(),
+                                        k2.read(cx).value().trim().to_string(),
+                                        m2.read(cx).value().trim().to_string(),
+                                    );
                                     let a = app_save.clone();
                                     a.update(cx, |app, cx| {
-                                        app.ai_config = cfg.clone();
+                                        // 只改这三项，三段提示词原样保留
+                                        app.ai_config.base_url = base_url;
+                                        // 输入框留空 = 保持现有 Key（界面上的掩码串绝不写回）
+                                        if !typed_key.is_empty() {
+                                            app.ai_config.api_key = typed_key;
+                                        }
+                                        app.ai_config.model = model;
+                                        let cfg = app.ai_config.clone();
                                         match store::save_config(&cfg) {
                                             Ok(p) => {
                                                 app.status = format!("大模型配置已保存 → {}", p.display()).into()
@@ -2505,7 +3310,144 @@ impl App {
         });
     }
 
-    /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复
+    /// 「配置 → 提示词配置…」：系统 / 概要 / 工程三段提示词（各自可恢复默认）
+    fn prompt_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.ai_config.clone();
+        self.cfg_sys_prompt_input
+            .update(cx, |i, cx| i.set_value(cfg.system_prompt.clone(), window, cx));
+        self.cfg_outline_prompt_input
+            .update(cx, |i, cx| i.set_value(cfg.outline_prompt.clone(), window, cx));
+        self.cfg_deck_prompt_input
+            .update(cx, |i, cx| i.set_value(cfg.deck_prompt.clone(), window, cx));
+
+        self.set_dialog_open(true, cx);
+        let app_save = cx.entity();
+        let app_cancel = cx.entity();
+        let sys = self.cfg_sys_prompt_input.clone();
+        let op = self.cfg_outline_prompt_input.clone();
+        let dp = self.cfg_deck_prompt_input.clone();
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (s1, o1, d1) = (sys.clone(), op.clone(), dp.clone());
+            let (s2, o2, d2) = (sys.clone(), op.clone(), dp.clone());
+            let app_save = app_save.clone();
+            let app_cancel = app_cancel.clone();
+            let app_close = app_save.clone();
+
+            // 一段提示词 = 标题行（含「恢复默认」）+ 多行输入框
+            let row = |title: &'static str,
+                       reset_id: &'static str,
+                       default_text: &'static str,
+                       input: Entity<TextareaState>,
+                       height: f32| {
+                let for_reset = input.clone();
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new(title).text_xs())
+                            .child(div().flex_1())
+                            .child(
+                                Button::new(reset_id)
+                                    .ghost()
+                                    .small()
+                                    .label("恢复默认")
+                                    .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                        let i = for_reset.clone();
+                                        i.update(cx, |i, cx| i.set_value(default_text, window, cx));
+                                    }),
+                            ),
+                    )
+                    .child(Textarea::new(&input).h(px(height)).w_full())
+            };
+
+            dialog
+                .on_close(move |_, _window, cx| {
+                    let a = app_close.clone();
+                    a.update(cx, |app, cx| app.set_dialog_open(false, cx));
+                })
+                .title("提示词配置")
+                .w(px(680.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(row(
+                            "系统提示词（全局，两个阶段都带）",
+                            "cfg-reset-system-prompt",
+                            store::DEFAULT_SYSTEM_PROMPT,
+                            s1,
+                            56.,
+                        ))
+                        .child(row(
+                            "概要提示词（① 概要：润色 Markdown 概要）",
+                            "cfg-reset-outline-prompt",
+                            store::DEFAULT_OUTLINE_PROMPT,
+                            o1,
+                            88.,
+                        ))
+                        .child(row(
+                            "工程提示词（② 工程：按 schema 美化布局 / 颜色 / 样式 / 交互）",
+                            "cfg-reset-deck-prompt",
+                            store::DEFAULT_DECK_PROMPT,
+                            d1,
+                            110.,
+                        )),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("prompt-cfg-cancel")
+                                .label("取消")
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    window.close_dialog(cx);
+                                    let a = app_cancel.clone();
+                                    a.update(cx, |app, cx| {
+                                        app.set_dialog_open(false, cx);
+                                        app.status = "已取消".into();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("prompt-cfg-save")
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                    window.close_dialog(cx);
+                                    let (sys_t, op_t, dp_t) = (
+                                        s2.read(cx).value().to_string(),
+                                        o2.read(cx).value().to_string(),
+                                        d2.read(cx).value().to_string(),
+                                    );
+                                    let a = app_save.clone();
+                                    a.update(cx, |app, cx| {
+                                        // 只改三段提示词，接口地址 / API Key / 模型原样保留
+                                        app.ai_config.system_prompt = sys_t;
+                                        app.ai_config.outline_prompt = op_t;
+                                        app.ai_config.deck_prompt = dp_t;
+                                        let cfg = app.ai_config.clone();
+                                        match store::save_config(&cfg) {
+                                            Ok(p) => {
+                                                app.status = format!("提示词已保存 → {}", p.display()).into()
+                                            }
+                                            Err(e) => app.status = format!("提示词保存失败：{e}").into(),
+                                        }
+                                        app.set_dialog_open(false, cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复    /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复
     ///
     /// 目前没有接入模型 —— `chat_reply()` 里是占位回复，替换那个函数即可接真实 API。
     fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2513,26 +3455,51 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.chat_msgs.push(ChatMsg {
-            role: ChatRole::User,
-            text,
-        });
+        // 概要模式走自己的消息列表与上下文（协议不同：markdown 重写 vs ops 改稿）
+        let outline = self.is_outline();
+        if outline {
+            self.outline_msgs.push(ChatMsg {
+                role: ChatRole::User,
+                text,
+            });
+        } else {
+            self.chat_msgs.push(ChatMsg {
+                role: ChatRole::User,
+                text,
+            });
+        }
         self.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+        // 刚发出去：面板底部显示「AI 正在思考…」，清掉上一次的「已回复」提示，滚到底
+        self.chat_busy = true;
+        self.chat_reply_note = "".into();
+        self.chat_scroll.scroll_to_bottom();
 
         let cfg = self.ai_config.clone();
         if cfg.api_key.trim().is_empty() || cfg.model.trim().is_empty() {
-            self.chat_msgs.push(ChatMsg {
+            let msg = ChatMsg {
                 role: ChatRole::Assistant,
                 text: "（未配置大模型）点顶部「配置 → 大模型配置…」填好接口地址 / API Key / 模型名后再发。"
                     .into(),
-            });
+            };
+            if outline {
+                self.outline_msgs.push(msg);
+            } else {
+                self.chat_msgs.push(msg);
+            }
+            self.chat_busy = false;
+            self.chat_reply_note = "未发送：还没配置大模型".into();
+            self.chat_scroll.scroll_to_bottom();
             cx.notify();
             return;
         }
 
         // 带上下文：把已有的对话一起发过去
-        let history: Vec<(String, String)> = self
-            .chat_msgs
+        let src = if outline {
+            &self.outline_msgs
+        } else {
+            &self.chat_msgs
+        };
+        let history: Vec<(String, String)> = src
             .iter()
             .filter_map(|m| {
                 let role = match m.role {
@@ -2544,29 +3511,64 @@ impl App {
             })
             .collect();
 
-        // 上下文：工程 Schema + 当前已加载 Deck 的全部 Slide（每次发送时按内存里最新的 deck 重新生成）
-        let context = if self.chat_include_context {
+        // 上下文：概要模式 = 概要协议 + 当前 Markdown；工程模式 = Schema + 全部 Slide
+        let context = if outline {
+            Some(build_outline_context(
+                &cfg.outline_prompt,
+                &self.outline_text(cx),
+            ))
+        } else {
+            // ② 的 Schema 上下文**始终自动注入**（没有开关）
             Some(build_chat_context(
                 &self.deck,
                 self.current,
                 &self.chat_ctx_elements,
+                &cfg.deck_prompt,
             ))
-        } else {
-            None
         };
 
         self.status = "AI 正在思考…".into();
         let task = cx.background_spawn(async move { call_model(&cfg, context.as_deref(), &history) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            this.update(cx, |app: &mut Self, cx| {
+            this.update_in(cx, |app: &mut Self, window, cx| {
                 let text = match res {
                     Ok(t) => t,
                     Err(e) => format!("（调用模型失败）{e}"),
                 };
+                if app.is_outline() {
+                    // 概要模式：回复里的 ```markdown 块整篇替换编辑器内容
+                    let cur = app.outline_text(cx);
+                    let (shown, notice, replaced) = apply_outline_reply(&cur, &text);
+                    let note_now = reply_note(&shown);
+                    if let Some(new_md) = replaced {
+                        app.outline_undo.push(cur);
+                        app.outline_input
+                            .update(cx, |s, cx| s.set_value(new_md, window, cx));
+                    }
+                    app.outline_msgs.push(ChatMsg {
+                        role: ChatRole::Assistant,
+                        text: shown,
+                    });
+                    if let Some(n) = notice {
+                        app.outline_msgs.push(ChatMsg {
+                            role: ChatRole::Notice,
+                            text: n.clone(),
+                        });
+                        app.status = n.into();
+                    } else {
+                        app.status = "AI 已回复".into();
+                    }
+                    app.chat_busy = false;
+                    app.chat_reply_note = note_now;
+                    app.chat_scroll.scroll_to_bottom();
+                    cx.notify();
+                    return;
+                }
                 // 回复里带 ```json {"ops":[…]} ``` 就直接改内存里的 deck（所见即所得）
                 let cur = app.current;
                 let (shown, notice, changed) = apply_reply_ops(&mut app.deck, cur, &text);
+                let note_now = reply_note(&shown);
                 app.chat_msgs.push(ChatMsg {
                     role: ChatRole::Assistant,
                     text: shown,
@@ -2585,6 +3587,9 @@ impl App {
                 } else {
                     app.status = "AI 已回复".into();
                 }
+                app.chat_busy = false;
+                app.chat_reply_note = note_now;
+                app.chat_scroll.scroll_to_bottom();
                 cx.notify();
             })
             .ok();
@@ -2594,22 +3599,19 @@ impl App {
     }
 
     /// 右侧：AI Chat 面板（消息列表 + 输入框）
+    ///
+    /// 面板块在两个阶段复用，只有「标题 / 协议 / 空态文案」不同：
+    /// ① 概要 = 整篇重写 Markdown；② 工程 = `ops` JSON 改稿。③ 预览导出阶段不显示。
     fn render_chat(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let msgs = self.chat_msgs.clone();
-        let n_slides = self.deck.slides.len();
-        let n_elements: usize = self.deck.slides.iter().map(|s| s.elements.len()).sum();
+        let outline = self.is_outline();
+        let msgs = if outline {
+            self.outline_msgs.clone()
+        } else {
+            self.chat_msgs.clone()
+        };
         let list = if msgs.is_empty() {
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    Label::new("还没有消息。\n在下面输入，Enter 发送。")
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .into_any_element()
+            // 空列表就留白（不显示占位文案）
+            v_flex().flex_1().min_h_0().into_any_element()
         } else {
             v_flex()
                 .id("chat-list")
@@ -2617,6 +3619,7 @@ impl App {
                 .min_h_0()
                 .w_full()
                 .gap_2()
+                .track_scroll(&self.chat_scroll)
                 .overflow_y_scrollbar()
                 .children(msgs.iter().map(|m| match m.role {
                     ChatRole::Notice => v_flex()
@@ -2668,7 +3671,19 @@ impl App {
                     .w_full()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("AI Chat").text_sm())
+                    .when(!outline, |d| {
+                        d.child(
+                            Button::new("chat-collapse")
+                                .ghost()
+                                .small()
+                                .label("▾")
+                                .tooltip("折叠 AI Chat（把空间让给画布）")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_panel(SidePanel::Chat, cx)
+                                })),
+                        )
+                    })
+                    .child(Label::new(if outline { "AI 辅助改概要" } else { "AI Chat" }).text_sm())
                     .child(div().flex_1())
                     .child(
                         Button::new("chat-clear")
@@ -2676,77 +3691,81 @@ impl App {
                             .small()
                             .label("清空")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat_msgs.clear();
-                                this.chat_ctx_elements.clear();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Label::new(format!(
-                            "上下文：Schema v{} + {} 页 / {} 元素{}",
-                            schema_version(),
-                            n_slides,
-                            n_elements,
-                            if self.chat_include_context { "" } else { "（未注入）" }
-                        ))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("chat-ctx-toggle")
-                            .ghost()
-                            .small()
-                            .label(if self.chat_include_context { "关闭上下文" } else { "开启上下文" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat_include_context = !this.chat_include_context;
-                                this.status = SharedString::from(if this.chat_include_context {
-                                    "AI 上下文：开（Schema + 全部 Slide）"
+                                if this.is_outline() {
+                                    this.outline_msgs.clear();
                                 } else {
-                                    "AI 上下文：关"
-                                });
+                                    this.chat_msgs.clear();
+                                    this.chat_ctx_elements.clear();
+                                }
                                 cx.notify();
                             })),
                     ),
             )
-            .when(!self.chat_ctx_elements.is_empty(), |el| {
-                let chips = v_flex().w_full().gap_1().child(
-                    Label::new(format!(
-                        "已加入上下文的元素（{}）—— 在预览里选中元素后点粉色框右上角的小圆点加入",
-                        self.chat_ctx_elements.len()
-                    ))
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-                );
-                el.child(chips).child(
+            // 顶部「上下文」Tag：只保留最新一个，可点 × 移除
+            .when(!outline && !self.chat_ctx_elements.is_empty(), |el| {
+                let id0 = self.chat_ctx_elements[0].clone();
+                let brief = element_brief(&self.deck, &id0);
+                let tag_text = format!("{id0} · {brief}");
+                let id_rm = id0.clone();
+                el.child(
                     h_flex()
                         .w_full()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(self.chat_ctx_elements.iter().enumerate().map(
-                            |(i, id)| {
-                                let id_rm = id.clone();
-                                Button::new(format!("ctx-chip-{i}"))
-                                    .ghost()
-                                    .small()
-                                    .label(format!("{id} ×"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.chat_ctx_elements.retain(|x| x != &id_rm);
-                                        this.status =
-                                            format!("已移出 AI 上下文：{id_rm}").into();
-                                        cx.notify();
-                                    }))
-                            },
-                        )),
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Label::new("上下文")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            gpui_kit::component::tag::Tag::secondary()
+                                .rounded_full()
+                                .child(
+                                    Label::new(tag_text)
+                                        .text_xs()
+                                        .text_color(cx.theme().secondary_foreground),
+                                ),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("ctx-clear")
+                                .ghost()
+                                .small()
+                                .label("×")
+                                .tooltip("移除上下文（清空）")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.chat_ctx_elements.clear();
+                                    this.status = format!("已移除 AI 上下文：{id_rm}").into();
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(list)
+            .when(
+                self.chat_busy || !self.chat_reply_note.is_empty(),
+                |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(if self.chat_busy {
+                                    "AI 正在思考…".to_string()
+                                } else {
+                                    self.chat_reply_note.to_string()
+                                })
+                                .text_xs()
+                                .text_color(if self.chat_busy {
+                                    cx.theme().foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                            ),
+                    )
+                },
+            )
             .child(
                 v_flex()
                     .w_full()
@@ -2768,6 +3787,11 @@ impl App {
             )
     }
 
+    /// **已不使用**：旧的右侧「文档 / 元素 / 放映」三页签面板。
+    /// 三阶段流程里它的职责被拆开了 —— 元素几何/文字在 ② 的「属性 / 控制台」，
+    /// 放映界面六项在 ③ 的 ⚙ 菜单，版式/过渡/自动播放仍留在 `App` 字段里。
+    /// 保留代码是为了需要时能重新挂回 UI（见 `design/designs/three-stage-flow.md` §5.2）。
+    #[allow(dead_code)]
     fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.right_tab;
         let tab_btn = |id: &'static str, key: u8, label: &'static str, cx: &mut Context<Self>| {
@@ -3290,23 +4314,49 @@ impl Render for App {
             self.export_dir_input
                 .update(cx, |i, cx| i.set_value(dir, window, cx));
         }
+        // ① 概要编辑器 → deck.outline（内容层真相；历史栈自带 300ms 合并）
+        self.sync_outline_to_deck(cx);
+        // 弹窗里确认过「覆盖并生成 / 另存为新工程」：在这里真正执行（有 Window）
+        if let Some(unique) = self.pending_generate.take() {
+            self.generate_deck_now(window, cx, unique);
+        }
+        // 弹窗里点了「清除已保存的 Key」：清掉并落盘
+        if self.pending_clear_key {
+            self.pending_clear_key = false;
+            self.ai_config.api_key.clear();
+            self.status = match store::save_config(&self.ai_config) {
+                Ok(p) => format!("已清除 API Key → {}", p.display()).into(),
+                Err(e) => format!("清除失败：{e}").into(),
+            };
+            cx.notify();
+        }
         // 撤销/重做：只要内存里的 deck 和上次入栈的状态不一样，就安排一步历史
         // （停手 300ms 才算一步：连续敲字合成一次；不论改动来自哪个入口）
         if self.deck != self.history_base {
             self.commit_history_soon(cx);
         }
-        // 画布工具栏上的「放映界面」下拉：当前开关状态 + 两个回调句柄
-        let chrome_now = self.deck.chrome.clone();
-        let chrome_btn_app = cx.entity();
-        let chrome_btn_open = cx.entity();
         // 标题跟着当前文件走（每帧设置开销可忽略，避免各处忘记同步）
         self.set_window_title(window);
-        if self.preview_mode {
-            return self.render_preview_mode(cx).into_any_element();
-        }
+        // 窗口宽度：AI Chat 面板按它算 30% 默认 / 50% 上限
+        self.win_w = f32::from(window.bounds().size.width);
+        // 三个阶段共用一套外壳：菜单栏 + 阶段条 + Body + 状态栏
         v_flex()
             .id("app")
             .size_full()
+            .on_action(cx.listener(|this, _: &StageOutline, window, cx| {
+                this.set_stage(Stage::Outline, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StageSchema, window, cx| {
+                this.set_stage(Stage::Schema, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StagePreview, window, cx| {
+                this.set_stage(Stage::Output, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PromptConfig, window, cx| {
+                this.prompt_config_dialog(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AddTextElement, _, cx| this.add_element("text", cx)))
+            .on_action(cx.listener(|this, _: &AddShapeElement, _, cx| this.add_element("shape", cx)))
             .on_action(cx.listener(|this, _: &NewDeck, window, cx| {
                 this.new_deck_action(window, cx)
             }))
@@ -3320,6 +4370,12 @@ impl Render for App {
             }))
             .on_action(cx.listener(|this, _: &ImportMarkdown, window, cx| {
                 this.import_markdown(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewOutline, window, cx| {
+                this.new_outline(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GenerateDeck, window, cx| {
+                this.generate_deck_from_outline(window, cx)
             }))
             .on_action(cx.listener(|this, _: &Ratio169, _, cx| {
                 this.set_canvas_ratio(model::RATIO_16_9.1, model::RATIO_16_9.2, cx)
@@ -3353,13 +4409,179 @@ impl Render for App {
                 cx.listener(|this, _: &ModelConfig, window, cx| this.ai_config_dialog(window, cx)),
             )
             .child(self.render_menubar(cx))
+            .child(self.render_stage_bar(cx))
+            .child(match self.stage {
+                Stage::Outline => self.render_outline_body(cx).into_any_element(),
+                Stage::Schema => self.render_schema_body(cx).into_any_element(),
+                Stage::Output => self.render_output_body(cx).into_any_element(),
+            })
+            .child(self.render_status_bar(cx))
+            .into_any_element()
+    }
+}
+
+impl App {
+    /// AI Chat 面板宽度：默认 30% 窗口宽，最大可拖到 50%（窗口变宽时跟着变）
+    fn chat_panel_width(&self) -> (f32, f32) {
+        let w = if self.win_w > 1.0 { self.win_w } else { 1180. };
+        let default = (w * 0.30).clamp(240., 780.);
+        let max = (w * 0.50).max(default + 40.);
+        (default, max)
+    }
+
+    /// 折叠/展开 ② 的「控制台」或「AI Chat」面板
+    fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
+        match panel {
+            SidePanel::Console => self.console_collapsed = !self.console_collapsed,
+            SidePanel::Chat => self.chat_collapsed = !self.chat_collapsed,
+        }
+        cx.notify();
+    }
+
+    /// 面板标题条（折叠时只剩它）：`▾ 属性 / 控制台` / `▸ AI Chat`
+    fn render_panel_toggle(&self, panel: SidePanel, cx: &mut Context<Self>) -> impl IntoElement {
+        let (collapsed, id, title) = match panel {
+            SidePanel::Console => (
+                self.console_collapsed,
+                "console-toggle",
+                "属性 / 控制台",
+            ),
+            SidePanel::Chat => (self.chat_collapsed, "chat-toggle", "AI Chat"),
+        };
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
             .child(
-                v_flex()
-                    .id("body")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .child(h_resizable("root")
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .label(format!(
+                        "{} {title}",
+                        if collapsed { "▸" } else { "▾" }
+                    ))
+                    .tooltip(if collapsed {
+                        "展开面板"
+                    } else {
+                        "折叠面板（把空间让给画布）"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(panel, cx))),
+            )
+    }
+
+    /// ② 画布的工具栏：撤销 · 重做 ｜ 页面 ▾ ｜ ＋元素 ▾ ｜ 比例 ▾ ｜ 缩放 ▾
+    /// （主按钮「预览导出 ▶」在阶段条右侧，不在这里重复；chrome 设置在 ③）
+    fn render_canvas_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let only_one = self.deck.slides.len() <= 1;
+        let at_first = self.current == 0;
+        let at_last = self.current + 1 >= self.deck.slides.len();
+        let selected = self.selected.is_some();
+
+        let fg = cx.theme().foreground;
+        let menu_btn = |id: &'static str, text: String| {
+            Button::new(id)
+                .small()
+                .ghost()
+                .label(text)
+                .text_color(fg)
+        };
+        // 下拉菜单里的项统一走 Action（和菜单栏同一套 Action，不会走偏）
+        let page_items = vec![
+            ("新建页 ⌘M".to_string(), "new-slide", false),
+            ("删除页".to_string(), "delete-slide", only_one),
+            ("上一页 ⌥⌘←".to_string(), "prev-slide", at_first),
+            ("下一页 ⌥⌘→".to_string(), "next-slide", at_last),
+        ];
+        h_flex()
+            .id("canvas-toolbar")
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("undo")
+                    .ghost()
+                    .icon(IconName::Undo)
+                    .tooltip("撤销（⌘Z）")
+                    .text_color(cx.theme().foreground)
+                    .disabled(self.undo_stack.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+            )
+            .child(
+                Button::new("redo")
+                    .ghost()
+                    .icon(IconName::Redo)
+                    .tooltip("重做（⇧⌘Z）")
+                    .text_color(cx.theme().foreground)
+                    .disabled(self.redo_stack.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
+            )
+            .child(div().w(px(8.)))
+            .child(
+                menu_btn("page-menu", "页面 ▾".to_string()).dropdown_menu_with_anchor(
+                    Anchor::BottomLeft,
+                    move |menu, _, _| {
+                        let mut menu = menu;
+                        for (text, action, disabled) in page_items.clone() {
+                            let act = match action {
+                                "new-slide" => Box::new(NewSlide) as Box<dyn gpui::Action>,
+                                "delete-slide" => Box::new(DeleteSlide),
+                                "prev-slide" => Box::new(PrevSlide),
+                                _ => Box::new(NextSlide),
+                            };
+                            menu = menu.menu_with_disabled(text, act, disabled);
+                        }
+                        menu
+                    },
+                ),
+            )
+            .child(
+                menu_btn("el-menu", "＋元素 ▾".to_string()).dropdown_menu_with_anchor(
+                    Anchor::BottomLeft,
+                    move |menu, _, _| {
+                        menu.menu_with_disabled(
+                            "文本",
+                            Box::new(AddTextElement) as Box<dyn gpui::Action>,
+                            false,
+                        )
+                        .menu_with_disabled("形状", Box::new(AddShapeElement), false)
+                    },
+                ),
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(if selected {
+                    "选中元素可直接在画布上拖动 / 缩放"
+                } else {
+                    "点画布里的元素 → 可拖动 / 缩放"
+                })
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+    }
+
+    /// ② 工程阶段的 body：幻灯片列表 | 画布（WebView 实时拖拽）| AI Chat
+    fn render_schema_body(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // 面板尺寸是「首次布局」时定下的（`resizable_panel::size` 只写 initial_size），
+        // 所以折叠/展开时给可拖拽组换一个 id：相当于重新初始化布局，新尺寸才会生效。
+        let console_collapsed = self.console_collapsed;
+        let chat_collapsed = self.chat_collapsed;
+        // AI Chat 面板：默认 30% 窗口宽，最大 50%
+        let (chat_default, chat_max) = self.chat_panel_width();
+        v_flex()
+            .id("body")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_resizable(SharedString::from(format!(
+                        "root-{chat_collapsed}-{console_collapsed}"
+                    )))
                     .child(
                         resizable_panel()
                             .size(px(220.))
@@ -3368,146 +4590,191 @@ impl Render for App {
                             .child(self.render_slides(cx)),
                     )
                     .child(
-                        v_resizable("center")
+                        v_resizable(SharedString::from(format!(
+                                "center-{console_collapsed}"
+                            )))
                             .child(
-                                resizable_panel()
-                                    .child(
-                                        v_flex()
-                                            .size_full()
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .border_b_1()
-                                                    .border_color(cx.theme().border)
-                                                    .child(Label::new("编辑").text_xs())
-                                                    .child(div().flex_1())
-                                                    .child(
-                                                        Button::new("undo")
-                                                            .ghost()
-                                                            .icon(IconName::Undo)
-                                                            .tooltip("撤销（⌘Z）")
-                                                            .text_color(cx.theme().foreground)
-                                                            .disabled(self.undo_stack.is_empty())
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.undo(cx)
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("redo")
-                                                            .ghost()
-                                                            .icon(IconName::Redo)
-                                                            .tooltip("重做（⇧⌘Z）")
-                                                            .text_color(cx.theme().foreground)
-                                                            .disabled(self.redo_stack.is_empty())
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.redo(cx)
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        // 预览/导出的「放映界面」全局开关（六项默认全开）
-                                                        Button::new("chrome-config")
-                                                            .ghost()
-                                                            .icon(IconName::Settings)
-                                                            .tooltip("放映界面（预览/导出）")
-                                                            .text_color(cx.theme().foreground)
-                                                            .dropdown_menu_with_anchor(
-                                                                Anchor::BottomLeft,
-                                                                move |menu, _, _| {
-                                                                    let ch = chrome_now.clone();
-                                                                    let mut menu = menu
-                                                                        .item(PopupMenuItem::label("放映界面（默认全开）"));
-                                                                    for (key, text, on) in [
-                                                                        ("progress", "顶部进度条", ch.progress),
-                                                                        ("dots", "底部翻页圆点", ch.dots),
-                                                                        ("counter", "右下角页码", ch.counter),
-                                                                        ("nav", "翻页按钮", ch.nav),
-                                                                        ("outline", "目录按钮", ch.outline),
-                                                                        ("hint", "快捷键提示条", ch.hint),
-                                                                    ] {
-                                                                        let app = chrome_btn_app.clone();
-                                                                        menu = menu.item(
-                                                                            PopupMenuItem::new(text)
-                                                                                .checked(on)
-                                                                                .on_click(move |_, _, cx| {
-                                                                                    app.update(
-                                                                                        cx,
-                                                                                        |app, cx| {
-                                                                                            app.toggle_chrome(
-                                                                                                key, cx,
-                                                                                            )
-                                                                                        },
-                                                                                    );
-                                                                                }),
-                                                                        );
-                                                                    }
-                                                                    menu
-                                                                },
-                                                            )
-                                                            .on_open_change(move |open, _, cx| {
-                                                                chrome_btn_open.update(cx, |app, cx| {
-                                                                    app.set_menu_open(*open, cx)
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("enter-preview")
-                                                            .primary()
-                                                            .label("▶ 预览")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| this.enter_preview(cx),
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(self.render_preview_slot(cx))
-                                            .into_any_element(),
-                                    ),
+                                resizable_panel().child(
+                                    v_flex()
+                                        .size_full()
+                                        .min_h_0()
+                                        .child(self.render_canvas_toolbar(cx))
+                                        .child(self.render_preview_slot(cx)),
+                                ),
                             )
                             .child(
                                 resizable_panel()
-                                    .size(px(210.))
-                                    .size_range(px(110.)..px(380.))
-                                    .child(self.render_console(cx)),
+                                    .size(px(if console_collapsed { 36. } else { 210. }))
+                                    .size_range(px(36.)..px(380.))
+                                    .when(console_collapsed, |p| p.fixed())
+                                    .child(
+                                        v_flex()
+                                            .size_full()
+                                            .min_h_0()
+                                            .child(self.render_panel_toggle(
+                                                SidePanel::Console,
+                                                cx,
+                                            ))
+                                            .when(!console_collapsed, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .child(self.render_console(cx)),
+                                                )
+                                            }),
+                                    ),
                             )
                             .into_any_element(),
                     )
                     .child(
                         resizable_panel()
-                            .size(px(300.))
-                            .size_range(px(240.)..px(420.))
+                            .size(px(if chat_collapsed { 110. } else { chat_default }))
+                            .size_range(px(110.)..px(chat_max))
                             .fixed()
-                            .child(self.render_chat(cx)),
-                    ),
+                            .child(if chat_collapsed {
+                                div()
+                                    .size_full()
+                                    .child(self.render_panel_toggle(SidePanel::Chat, cx))
+                                    .into_any_element()
+                            } else {
+                                self.render_chat(cx).into_any_element()
+                            }),
                     ),
             )
-            .child(
-                StatusBar::new()
-                    .left(Label::new(self.status.clone()).text_xs())
-                    .right(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                Label::new(format!(
-                                    "{} 页 · 第 {} 页 · 方案：{}{}",
-                                    self.deck.slides.len(),
-                                    self.current + 1,
-                                    self.preview_scheme,
-                                    if self.dirty { " · 未保存" } else { "" }
-                                ))
-                                .text_xs(),
-                            )
-                            .child(
-                                Label::new(version_line())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
+    }
+
+    /// 三阶段共用的一条状态栏
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        StatusBar::new()
+            .left(Label::new(self.status.clone()).text_xs())
+            .right(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Label::new(match self.stage {
+                            Stage::Outline => {
+                                let pages = model::outline_heading_count(
+                                    &self.outline_input.read(cx).value(),
+                                );
+                                format!("{} 阶段 · 概要 {} 页", self.stage.label(), pages)
+                            }
+                            _ => format!(
+                                "{} 阶段 · {} 页 · 第 {} 页 · 方案：{}{}",
+                                self.stage.label(),
+                                self.deck.slides.len(),
+                                self.current + 1,
+                                self.preview_scheme,
+                                if self.dirty { " · 未保存" } else { "" }
                             ),
+                        })
+                        .text_xs(),
                     )
-            )
-            .into_any_element()
+                    .child(
+                        Label::new(version_line())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )    }
+
+    /// 阶段条：① 概要 ── ② 工程 ── ③ 预览导出；右侧放「本阶段主按钮」
+    fn render_stage_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur = self.stage;
+        let can_output = !self.deck.slides.is_empty();
+        // ① 的守卫：概要有至少 1 页才允许「生成演示」
+        let pages = model::outline_stats(&self.outline_text(cx)).pages;
+        let can_generate = pages > 0;
+        let deck_name = self
+            .deck_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".into());
+        let outline_name = self
+            .outline_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未落盘".into());
+
+        let cell = |stage: Stage, id: &'static str, text: String, enabled: bool| {
+            let active = stage == cur;
+            Button::new(id)
+                .small()
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.ghost())
+                .label(text)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_stage(stage, window, cx)
+                }))
+        };
+
+        h_flex()
+            .id("stage-bar")
+            .w_full()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(cell(
+                Stage::Outline,
+                "stage-outline",
+                format!("① 概要 · {outline_name}"),
+                true,
+            ))
+            .child(Label::new("──").text_xs().text_color(cx.theme().muted_foreground))
+            .child(cell(
+                Stage::Schema,
+                "stage-schema",
+                format!("② 工程 · {deck_name}"),
+                true,
+            ))
+            .child(Label::new("──").text_xs().text_color(cx.theme().muted_foreground))
+            .child(cell(
+                Stage::Output,
+                "stage-output-btn",
+                format!("③ 预览导出 · {}", if can_output { "可导出" } else { "先写概要" }),
+                can_output,
+            ))
+            .child(div().flex_1())
+            .child(match cur {
+                Stage::Outline => Button::new("stage-primary")
+                    .primary()
+                    .small()
+                    .label(if can_generate {
+                        format!("生成演示 ▶ ⌘↩（{pages} 页）")
+                    } else {
+                        "生成演示 ▶（先写 `## 标题`）".to_string()
+                    })
+                    .disabled(!can_generate)
+                    .tooltip(if can_generate {
+                        "按概要生成幻灯片工程（⌘↩）"
+                    } else {
+                        "概要里还没有标题页：写一行 `## 标题` 就能开一页"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.generate_deck_from_outline(window, cx)
+                    }))
+                    .into_any_element(),
+                Stage::Schema => Button::new("stage-primary")
+                    .primary()
+                    .small()
+                    .label("预览导出 ▶ ⌘3")
+                    .on_click(cx.listener(|this, _, _, cx| this.enter_preview(cx)))
+                    .into_any_element(),
+                Stage::Output => Button::new("stage-primary")
+                    .primary()
+                    .small()
+                    .label("导出 HTML… ⌘E")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.path_dialog(PathDialogMode::Export, window, cx)
+                    }))
+                    .into_any_element(),
+            })
     }
 }
 
@@ -3602,6 +4869,165 @@ fn element_brief(deck: &Deck, id: &str) -> String {
             fmt_num(el.frame.h)
         ),
         model::Props::Table { rows, .. } => format!("table {}行×{}列", rows.len(), rows.first().map(|r| r.len()).unwrap_or(0)),
+    }
+}
+
+/// 把「最新上下文」写进列表：**清空旧的、只留这一个**（返回 true = 换成了新的）
+fn keep_only_ctx(ctx: &mut Vec<String>, id: &str) -> bool {
+    let same = ctx.len() == 1 && ctx[0] == id;
+    ctx.clear();
+    ctx.push(id.to_string());
+    !same
+}
+
+/// 「✓ AI 已回复 · 128 字」：面板底部的收尾提示（回复完成后显示，发新消息时清掉）
+fn reply_note(shown: &str) -> SharedString {
+    let n = shown.chars().filter(|c| !c.is_whitespace()).count();
+    format!("✓ AI 已回复 · {n} 字").into()
+}
+
+/// 概要模式协议：告诉模型它可以直接整篇重写大纲
+const OUTLINE_GUIDE: &str = r#"【概要改稿协议】
+你在帮用户写一份 PPT 概要（Markdown）。约定：
+- `#` / `##` / `###` 开头的行各起一页，标题文字就是该页标题；其后到下一个标题之间的文字是该页正文（每行一条要点）。
+- 需要修改概要时：在回复里放一个 ```markdown 代码块，内容是**完整**改写后的概要（不是 diff，也不是片段）。
+  我会立即用它整篇替换左侧编辑器里的内容，用户可撤销。
+- 代码块外面的文字是给人看的简短说明。
+- 不需要改概要（只是问答）时，不要给代码块。
+- 不要输出 HTML / JSON / 工程 schema。"#;
+
+/// 概要对话的上下文：概要提示词（用户可改）+ 机器协议 + 当前 Markdown 全文
+fn build_outline_context(prompt: &str, md: &str) -> String {
+    let mut out = String::new();
+    let p = prompt.trim();
+    if !p.is_empty() {
+        out.push_str("【概要设计提示词（怎么润色概要）】\n");
+        out.push_str(p);
+        out.push_str("\n\n");
+    }
+    out.push_str(OUTLINE_GUIDE);
+    out.push_str("\n\n【当前 PPT 概要（Markdown）】\n");
+    out.push_str(md);
+    if out.chars().count() > CHAT_CONTEXT_MAX_CHARS {
+        let cut: String = out.chars().take(CHAT_CONTEXT_MAX_CHARS).collect();
+        out = format!("{cut}\n…（上下文超长，已截断）");
+    }
+    out
+}
+
+/// 取出回复里第一个 ```markdown / ```md 代码块（不带语言标记的也接受），
+/// 返回 `(块内容, 去掉块后的正文)`
+fn extract_markdown_block(text: &str) -> Option<(String, String)> {
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("```") {
+        let start = i + rel;
+        let after = &text[start + 3..];
+        let nl = after.find('\n')?;
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body_start = start + 3 + nl + 1;
+        let end_rel = text[body_start..].find("```")?;
+        let body_end = body_start + end_rel;
+        let body = &text[body_start..body_end];
+        let is_md = lang.is_empty()
+            || lang == "markdown"
+            || lang == "md"
+            || lang == "mdx";
+        if is_md && !body.trim().is_empty() {
+            let mut cleaned = String::new();
+            cleaned.push_str(&text[..start]);
+            cleaned.push_str(&text[(body_end + 3).min(text.len())..]);
+            return Some((body.trim_matches('\n').to_string() + "\n", cleaned));
+        }
+        i = body_end + 3;
+        if i >= text.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// 概要模式的 AI 回复处理：带 ```markdown 块就整篇替换。
+///
+/// 返回 `(给人看的正文, 面板提示, 新的概要全文)`。
+fn apply_outline_reply(cur_md: &str, reply: &str) -> (String, Option<String>, Option<String>) {
+    let Some((block, cleaned)) = extract_markdown_block(reply) else {
+        return (reply.to_string(), None, None);
+    };
+    let pages = model::outline_heading_count(&block);
+    if pages == 0 {
+        return (
+            reply.to_string(),
+            Some("AI 给的 markdown 没有 # / ## / ### 标题，未替换概要".into()),
+            None,
+        );
+    }
+    let shown = cleaned.trim().to_string();
+    let shown = if shown.is_empty() {
+        "（已按上一条回复更新概要）".to_string()
+    } else {
+        shown
+    };
+    let changed = block.trim() != cur_md.trim();
+    let notice = if changed {
+        format!("AI 已更新概要：{pages} 页（可点「撤销 AI 改动」回退）")
+    } else {
+        format!("AI 给的概要跟当前一样：{pages} 页")
+    };
+    (
+        shown,
+        Some(notice),
+        if changed { Some(block) } else { None },
+    )
+}
+
+/// 文件名冲突时自动加 `-2`、`-3`…（「另存为新工程」用）：`a.md` → `a-2.md`
+fn unique_path(path: &std::path::Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "deck".into());
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    for n in 2..1000 {
+        let name = if ext.is_empty() {
+            format!("{stem}-{n}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        };
+        let cand = path.with_file_name(name);
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 文件名安全化：空白/路径分隔符/不可用的字符换成 `_`，限 40 字
+fn outline_slug(title: &str) -> String {
+    let mut s = String::new();
+    for c in title.trim().chars() {
+        if c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            // 连续的空白/非法字符只出一个 `_`
+            if !s.ends_with('_') {
+                s.push('_');
+            }
+        } else if !c.is_control() {
+            s.push(c);
+        }
+        if s.chars().count() >= 40 {
+            break;
+        }
+    }
+    let s = s.trim_matches('_').to_string();
+    if s.is_empty() {
+        "outline".into()
+    } else {
+        s
     }
 }
 
@@ -3933,8 +5359,14 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
 ///   2. 当前已加载 Deck 的设置与**全部 Slide**（含每个元素）
 ///   3. 用户手动点选加入的元素（`ctx_ids`）
 ///   4. 改稿协议（`ops`）
-fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String]) -> String {
+fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String], prompt: &str) -> String {
     let mut out = String::new();
+    let p = prompt.trim();
+    if !p.is_empty() {
+        out.push_str("【工程美化提示词（怎么按 schema 改布局 / 颜色 / 样式 / 交互）】\n");
+        out.push_str(p);
+        out.push_str("\n\n");
+    }
     out.push_str("【工程文件 JSON Schema（docs/deck.schema.json，压缩版）】\n");
     out.push_str(compact_deck_schema());
     out.push_str("\n\n");
@@ -4146,6 +5578,11 @@ fn main() {
         // 菜单里就能看到这些快捷键提示（菜单项绑定了 Action）
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewDeck, None),
+            KeyBinding::new("cmd-1", StageOutline, None),
+            KeyBinding::new("cmd-2", StageSchema, None),
+            KeyBinding::new("cmd-3", StagePreview, None),
+            KeyBinding::new("cmd-shift-n", NewOutline, None),
+            KeyBinding::new("cmd-enter", GenerateDeck, None),
             KeyBinding::new("cmd-o", OpenDeck, None),
             KeyBinding::new("cmd-s", SaveDeck, None),
             KeyBinding::new("cmd-shift-s", SaveDeckAs, None),
@@ -4276,6 +5713,137 @@ mod ops_tests {
         let (_, _, changed2) = apply_reply_ops(&mut d, 0, &reply2);
         assert!(changed2);
         assert!(!d.slides[0].elements.iter().any(|e| e.id == aid));
+    }
+
+    #[test]
+    fn prompts_are_split_per_stage_and_ordered() {
+        use crate::{build_chat_context, build_outline_context};
+        // 概要上下文：概要提示词在最前，然后是机器协议，最后是当前概要
+        let ctx = build_outline_context("把标题改得更有力", "# T\n\n## A\n- x\n");
+        let p = ctx.find("把标题改得更有力").expect("应带概要提示词");
+        let g = ctx.find("【概要改稿协议】").expect("应带机器协议");
+        let c = ctx.find("【当前 PPT 概要（Markdown）】").expect("应带当前概要");
+        assert!(p < g && g < c, "顺序应为 提示词 → 协议 → 内容");
+        // 空提示词就不出现那一段
+        let ctx2 = build_outline_context("   ", "# T\n");
+        assert!(!ctx2.contains("【概要设计提示词"));
+
+        // 工程上下文：工程提示词在最前，Schema 与 ops 协议在它后面
+        let deck = model::new_deck();
+        let cctx = build_chat_context(&deck, 0, &[], "少用特效，多留白");
+        let p2 = cctx.find("少用特效，多留白").expect("应带工程提示词");
+        let sch = cctx.find("【工程文件 JSON Schema").expect("应带 Schema");
+        let ops = cctx.find("【改稿协议】").expect("应带 ops 协议");
+        assert!(p2 < sch && sch < ops);
+        // 两个阶段的提示词互不串味
+        assert!(!ctx.contains("工程美化提示词"));
+        assert!(!cctx.contains("概要设计提示词"));
+    }
+
+    #[test]
+    fn ai_config_prompts_default_and_compat() {
+        use crate::store::{AiConfig, DEFAULT_DECK_PROMPT, DEFAULT_OUTLINE_PROMPT};
+        let d = AiConfig::default();
+        assert_eq!(d.outline_prompt, DEFAULT_OUTLINE_PROMPT);
+        assert_eq!(d.deck_prompt, DEFAULT_DECK_PROMPT);
+        assert!(DEFAULT_OUTLINE_PROMPT.contains("Markdown 概要"));
+        assert!(DEFAULT_DECK_PROMPT.contains("schema"));
+
+        // 旧 config.json（没有这两个字段）也能读出来 → 落到默认值
+        let old = r#"{"base_url":"http://x/v1","api_key":"k","model":"m","system_prompt":"s"}"#;
+        let cfg: AiConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.outline_prompt, DEFAULT_OUTLINE_PROMPT);
+        assert_eq!(cfg.deck_prompt, DEFAULT_DECK_PROMPT);
+        // 新的两个字段能存能读
+        let mut edited = AiConfig::default();
+        edited.outline_prompt = "自定义概要提示词".into();
+        edited.deck_prompt = "自定义工程提示词".into();
+        let json = serde_json::to_string(&edited).unwrap();
+        let back: AiConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.outline_prompt, "自定义概要提示词");
+        assert_eq!(back.deck_prompt, "自定义工程提示词");
+    }
+
+    #[test]
+    fn config_lives_in_the_project_dir() {
+        use crate::store::config_path;
+        let p = config_path();
+        let s = p.to_string_lossy().to_string();
+        // 不放在用户目录：默认就在工程目录下的 .hppt-ide/config.json
+        if std::env::var("HPPT_CONFIG").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            assert!(s.contains(".hppt-ide/config.json"), "{s}");
+            assert!(
+                s.starts_with(env!("CARGO_MANIFEST_DIR")),
+                "应在工程目录下：{s}"
+            );
+            let legacy = format!("{}/.hppt-ide", std::env::var("HOME").unwrap_or_default());
+            assert!(!s.starts_with(&legacy), "不应落在用户目录：{s}");
+        }
+    }
+
+    #[test]
+    fn ctx_keeps_only_the_latest_element() {
+        use crate::keep_only_ctx;
+        let mut ctx: Vec<String> = Vec::new();
+        // 第一次加入
+        assert!(keep_only_ctx(&mut ctx, "s1-e1"));
+        assert_eq!(ctx, vec!["s1-e1".to_string()]);
+        // 再加另一个 → 旧的被清掉，只留最新
+        assert!(keep_only_ctx(&mut ctx, "s2-e3"));
+        assert_eq!(ctx, vec!["s2-e3".to_string()], "应只保留最新上下文");
+        // 重复加入同一个 → 列表不变，算“没换”
+        assert!(!keep_only_ctx(&mut ctx, "s2-e3"));
+        assert_eq!(ctx, vec!["s2-e3".to_string()]);
+        // 删除（点 Tag 上的 ×）
+        ctx.clear();
+        assert!(ctx.is_empty());
+    }
+
+    #[test]
+    fn mask_secret_hides_the_middle() {
+        use crate::store::mask_secret;
+        // 头尾各 4 位，中间固定 8 个星号；原 Key 的中间部分不出现在结果里
+        let k = "sk-b5b47f7932539782a293fc34320c71b7b2ef65bd4544027235132d03784174f2";
+        let m = mask_secret(k);
+        assert_eq!(m, "sk-b********74f2");
+        assert!(!m.contains("b5b47f79"));
+        assert!(!m.contains("2539782"));
+        // 短串全打码；空 → 未设置
+        assert_eq!(mask_secret("12345678"), "********");
+        assert_eq!(mask_secret("1234"), "****");
+        assert_eq!(mask_secret("   "), "未设置");
+        assert_eq!(mask_secret(""), "未设置");
+    }
+
+    #[test]
+    fn outline_reply_replaces_whole_markdown() {
+        use crate::{apply_outline_reply, extract_markdown_block, outline_slug};
+        let cur = "# 旧标题\n\n## 第一页\n- 旧要点\n";
+        let reply = "我把它扩成三页了：\n```markdown\n# 新标题\n\n## 第一页\n- 要点 A\n\n## 第二页\n- 要点 B\n```\n需要的话继续。";
+        let (shown, notice, new_md) = apply_outline_reply(cur, reply);
+        let new_md = new_md.expect("应整篇替换");
+        assert_eq!(crate::model::outline_heading_count(&new_md), 3);
+        assert!(!shown.contains("```"), "代码块应被剥掉：{shown}");
+        assert!(shown.contains("我把它扩成三页了"));
+        assert!(notice.unwrap().contains("3 页"));
+        // 从概要能直接生出 3 页工程
+        assert_eq!(crate::model::slides_from_markdown(&new_md).len(), 3);
+
+        // 没有代码块 → 不动概要
+        let (_, notice2, md2) = apply_outline_reply(cur, "建议你把第二页精简一下。");
+        assert!(md2.is_none());
+        assert!(notice2.is_none());
+        // 没标题的 markdown 块 → 不替换，给提示
+        let (_, notice3, md3) = apply_outline_reply(cur, "```markdown\n就是一段话\n```");
+        assert!(md3.is_none());
+        assert!(notice3.unwrap().contains("没有"));
+        // 给定 markdown 代码块→能抽出并能从里面去重
+        let (body, cleaned) = extract_markdown_block("看这里：```md\n# A\n```\n完").unwrap();
+        assert!(body.starts_with("# A"));
+        assert!(!cleaned.contains("```"));
+        // 文件名安全化
+        assert_eq!(outline_slug("2024 年度 / 总结"), "2024_年度_总结");
+        assert_eq!(outline_slug("   "), "outline");
     }
 
     #[test]

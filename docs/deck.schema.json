@@ -30,6 +30,12 @@
       "default": "",
       "description": "用户 JS（脚本控制台那份）。每次 apply 后重跑；导出时在翻页脚本前执行（try/catch 包裹）。需幂等。"
     },
+    "outline": {
+      "type": "string",
+      "default": "",
+      "maxLength": 64000,
+      "description": "概要（Markdown 文本）：内容层的真相，随工程一起保存。`#` / `##` / `###` + 空格各开一页（与 slides_from_markdown 同一规则）。空字符串不序列化。"
+    },
     "slides": {
       "type": "array",
       "default": [],

@@ -40,19 +40,26 @@ cargo run -- --help                      # 用法
 ### 顶部菜单栏
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│ 文件  视图  帮助                          deck.hppt.json · 未保存 │
-├──────────┬───────────────────────────────┬───────────────────┤
-│ 幻灯片列表 │          预览 + 控制台          │      AI Chat      │
-└──────────┴───────────────────────────────┴───────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ 文件  视图  配置                                                      │
+├──────────────────────────────────────────────────────────────────┤
+│ ① 概要 ── ② 工程 ── ③ 预览导出                    [ 本阶段主按钮 ] │ ← 阶段条
+├──────────────────────────────────────────────────────────────────┤
+│ Body：① 左 Markdown 编辑器 + 右 AI 改概要                         │
+│       ② 幻灯片列表 + 画布（拖拽）+ 属性/控制台 + AI Chat           │
+│       ③ WebView 放映（导出件本体）                                 │
+├──────────────────────────────────────────────────────────────────┤
+│ 状态栏：<一句话提示>                        阶段 · 页数 · 方案 · v… │
+└──────────────────────────────────────────────────────────────────┘
 ```
+
+三个阶段共用一套外壳（菜单栏 + 阶段条 + Body + 状态栏），详见下面的「三阶段流程」。
 
 | 菜单 | 项（括号里是快捷键，绑定 Action 后自动显示） |
 | --- | --- |
-| **文件** | 新建文稿 ⌘N · 打开… ⌘O · ─── · 保存 ⌘S · 另存为… ⇧⌘S · ─── · 新建页 ⌘M · 删除页 · ─── · 上一页 ⌥⌘← · 下一页 ⌥⌘→ · ─── · 导入 Markdown 大纲… · ─── · 导出 HTML… ⌘E |
-| **视图** | 预览放映（导出效果）⌘⇧P · ─── · 外观方案（暗色/亮色/科技蓝白/科技深蓝）· ─── · 画布 16:9（1280×720）/ 画布 4:3（1024×768）· ─── · 适应窗口 / 100% / 150% · ─── · 暗色主题 / 亮色主题 |
-| **配置** | 大模型配置…（接口地址 / API Key / 模型 / 系统提示词，存 `~/.hppt-ide/config.json`，文件权限 600） |
-| **帮助** | 快捷键 · 关于 my-hppt-ide |
+| **文件** | 新建文稿 ⌘N · 新建 PPT 概要… ⌘⇧N · 打开… ⌘O · ─── · 保存 ⌘S · 另存为… ⇧⌘S · ─── · 新建页 ⌘M · 删除页 · ─── · 上一页 ⌥⌘← · 下一页 ⌥⌘→ · ─── · 导入 Markdown 大纲… · ─── · 导出 HTML… ⌘E |
+| **视图** | ① 概要 ⌘1 · ② 工程 ⌘2 · ③ 预览导出 ⌘3 · ─── · 预览放映（导出效果）⌘⇧P · ─── · 画布 16:9 / 4:3（仅 ② 可用）· ─── · 适应窗口 / 100% / 150%（仅 ②）· ─── · 外观方案（暗色/亮色/科技蓝白/科技深蓝） |
+| **配置** | 大模型配置…（接口地址 / **API Key 打码显示、不可复制** / 模型）· 提示词配置…（系统 / 概要 / 工程三段提示词）　—　都存 **工程目录**下的 `.hppt-ide/config.json`（`gpui-demo/.hppt-ide/config.json`） |
 
 > **打开只接受 `*.hppt.json`**（导入只接受 `.md / .markdown / .txt`）。
 > gpui 的 `PathPromptOptions` 只有 `files/directories/multiple/prompt`，没有扩展名过滤字段，
@@ -143,6 +150,64 @@ cargo run -- --help                      # 用法
 `导入 Markdown 大纲…`：`#` / `##` / `###` 各起一页，其后文字当正文（`model::slides_from_markdown`，有单测）；
 导入后路径变为 `<md 所在目录>/<md 名>.hppt.json`，此时是未保存状态。
 
+### 三阶段流程（① 概要 → ② 工程 → ③ 预览导出）
+
+产物链就是流程：每个阶段一个**主产物** + 一个**主按钮**（阶段条最右侧）。
+
+```
+① 概要  outline.md ──生成演示──▶ ② 工程 deck.hppt.json ──导出──▶ ③ 输出 deck.html
+  (人写 / AI 改)                  (拖拽 / 属性 / AI ops)          (只读放映件)
+        ▲                                  │
+        └──────── 回读（显式点，不动 slides）─┘
+```
+
+| 阶段 | 主产物 | 主按钮 | 布局 |
+| --- | --- | --- | --- |
+| **① 概要**（⌘1 / 文件→新建 PPT 概要…⌘⇧N） | `decks/<名字>.md` + `deck.outline` | `生成演示 ▶ ⌘↩` | 左 Markdown 编辑器（可拖宽）+ 右「AI 辅助改概要」+ 底部体检行 |
+| **② 工程**（⌘2，默认） | `decks/<名字>.hppt.json` | `预览导出 ▶ ⌘3` | 幻灯片列表 + 画布（WebView 实时拖拽）+ 属性/控制台 + AI Chat |
+| **③ 预览导出**（⌘3） | `decks/<名字>.html` | `导出 HTML… ⌘E` | 顶条（返回编辑 / 目标文件 / 放映界面 ⚙）+ WebView |
+
+**状态机**：`App::stage: Stage { Outline, Schema, Output }`（取代原来的 `outline_mode` / `preview_mode` 两个 bool）。
+转换唯一入口 `set_stage()`；`⌘1/⌘2/⌘3`、阶段条三个格子、视图菜单三项都绑同一个 Action。
+
+**WebView 显隐单点**：`sync_webview()` 是唯一入口，`want = stage != Outline && !menu_open && !dialog_open`。
+（原生 WebView 是窗口子视图，会盖住 GPUI 内容；以前散在 6 处各算一遍，漏一处就被盖住。）
+
+**阶段 ① 概要的要点**
+
+- 进入方式：`⌘⇧N` / 文件→新建 PPT 概要…（预填 3 页模板，`model::outline_template()`）；
+  `⌘1` / 阶段条 ①（**回读**：`deck.outline` → 同名 `.md` → `outline_from_deck(&deck)`，**不动 slides**）。
+- 真相是 `deck.outline`（随工程保存/打开，空则不写进 JSON）；编辑器每帧比对写回（历史栈自带 300ms 合并）。
+- 体检行：`概要体检：N 页 · M 要点` + 告警（`model::outline_stats`：`##标题` 缺空格、标题后没文字、没有标题页）
+  + 「⚠ 概要与当前幻灯片不同步，点『生成演示』才会生效」（点它直接生成）/「✓ 与当前幻灯片一致」。
+- **生成演示**（⌘↩ / 主按钮）：0 页不放行（按钮置灰 + tooltip）；`dirty` 且已有幻灯片时先弹
+  **覆盖冲突弹窗**（取消 / 另存为新工程（文件名冲突自动加 `-2`、`-3`）/ 覆盖并生成）；
+  通过后写 `<名字>.md` + `<名字>.hppt.json`（含 `outline` 字段）→ 切到 ② → `sync_all_inputs` + `push_preview`。
+- **AI 协议是「整篇重写」**（`OUTLINE_GUIDE`）：系统消息 = 协议 + 当前概要全文；回复里带
+  ` ```markdown ` 块就整体替换编辑器内容（替换前压 `outline_undo`，点「撤销 AI 改动」逐次回弹）；
+  没有块只当问答；块里没有 `#/##/###` 标题会被拒。概要对话存 `outline_msgs`，与工程改稿对话（`chat_msgs`）分开。
+
+**阶段 ② 工程的要点**
+
+- 画布工具栏：`撤销 · 重做 ｜ 页面 ▾ ｜ ＋元素 ▾`（Actions 与菜单同一套）；比例 / 缩放仍在「视图」菜单里。
+- 「属性 / 控制台」与「AI Chat」都可折叠（标题条箭头）；折叠/展开会换 `h_resizable` 的 id 重新初始化布局
+  （`resizable_panel::size` 只在首次布局生效）。
+- **AI Chat 面板宽度**：默认 **30% 窗口宽**，最大可拖到 **50%**（`App::chat_panel_width()`，`win_w` 每帧从
+  `window.bounds()` 刷新，所以窗口变大时上限跟着变）；① 概要阶段右栏同一套规则。
+- 文件菜单里的页面类项只在 ② 可用；视图菜单里的比例/缩放在非 ② 阶段置灰。
+
+**阶段 ③ 预览导出的要点**
+
+- 顶条：`← 返回编辑`、`目标：<html 路径>`（导出后跟着更新）、`放映界面 ⚙`（六项 chrome 只在这里）。
+- `⌘S` 按阶段语义：① 存 `.md` / ② 存 `.hppt.json` / ③ 直接导出 `.html`（不弹对话框）。
+- `Esc` / `⌘⇧P` / `⌘3` 都能退出预览。
+
+**同名三件套**（`App::deck_siblings`）：命名顺序 = 显式导入过的 `.md` → `deck.outline` 第一个标题（`outline_slug`）→
+当前工程文件名；所以直接打开 `decks/deck.hppt.json` 时就是 `deck.md` / `deck.hppt.json` / `deck.html`。
+
+单测：`model::tests::{outline_template_is_valid_and_countable, outline_stats_counts_and_warns,
+outline_from_deck_roundtrip, deck_outline_field_roundtrips_json}`、`ops_tests::outline_reply_replaces_whole_markdown`。
+
 ### 导出对话框
 
 点工具栏「导出…」会弹出对话框（不再直接写盘）：
@@ -154,12 +219,12 @@ cargo run -- --help                      # 用法
 | 导出 / 取消 | 导出后状态栏显示完整路径；取消则什么都不写 |
 
 > 弹窗期间会**先隐藏预览 WebView**：`gpui-pre` 后端下原生 WebView 是子视图，会盖住同矩形的 GPUI 内容
-> （见 `docs/assumption-validation.md` 的 A1 结论）。对话框关闭后自动恢复显示。
+> （见 `design/requirements/assumption-validation.md` 的 A1 结论）。对话框关闭后自动恢复显示。
 >
-> **顶部下拉菜单（文件 / 视图 / 帮助）同理**：展开时先把 WebView 藏起来，否则菜单右半边会被
+> **顶部下拉菜单（文件 / 视图 / 配置）同理**：展开时先把 WebView 藏起来，否则菜单右半边会被
 > WebView 盖掉（只会看到左侧一截）。菜单的 `on_open_change` 回调 → `App::set_menu_open`；
-> 显隐统一由 `App::set_preview_visible` 按「请求值 ∧ 没有菜单/弹窗盖在上面」决定
->（`menu_open` / `dialog_open` 两个标记），所以「菜单项里弹对话框」这类嵌套也不会互相抢显示。
+> 显隐统一由 `App::sync_webview` 按「阶段不是 ① 概要 ∧ 没有菜单/弹窗盖在上面」决定
+> （`stage` / `menu_open` / `dialog_open` 三个输入），所以「菜单项里弹对话框」这类嵌套也不会互相抢显示。
 
 首次编译约 6–8 分钟（~400 crate）。窗口打开后：
 
@@ -412,20 +477,92 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
 - 发送：`App::send_chat()` 追加用户消息 → `cx.background_spawn` 里调 `call_model()`（**OpenAI 兼容 `/chat/completions`**，
   用系统 `curl`，不引额外依赖；带整段对话上下文 + `system_prompt`）→ 回复追加成 AI 消息；失败时把错误原文显示成一条 AI 消息。
   没配 API Key / 模型名时会提示去「配置 → 大模型配置…」填。
-- 配置：`store::AiConfig { base_url, api_key, model, system_prompt }`，读写 `~/.hppt-ide/config.json`
+- 配置：`store::AiConfig { base_url, api_key, model, system_prompt, outline_prompt, deck_prompt }`，读写工程目录下的 `.hppt-ide/config.json`
   （`store::load_config()` / `store::save_config()`，写盘后 chmod 600）；默认
   `base_url=http://coder.devops.northking.net/v1`、`model=deepseek-v4.1-flash-1017`、`api_key` 留空由用户自己填。
   接口地址若已经写成 `…/chat/completions` 就不会再重复拼。
-- 原来的「文档 / 元素 / 放映」三个标签页（标题/正文/备注/版式/加元素、元素样式/步骤/行为、过渡/自动播放/chrome/外观方案）
-  已从 UI 上移除；对应的字段与方法仍留在 `main.rs` 里（`#[allow(dead_code)]` 标注），需要时可重新挂回菜单。
+- 原来的「文档 / 元素 / 放映」三个标签页（`render_inspector`）已从 UI 上移除，函数留在 `main.rs`（`#[allow(dead_code)]`
+  并注明原因）；它们的职责已拆到三阶段：元素几何/文字在 ② 的「属性 / 控制台」，放映界面六项在 ③ 的 ⚙，版式/过渡/自动播放仍是 `App` 字段。
+- 面板在两个模式下复用：工程模式（消息 = `chat_msgs`，**Schema + 全部 Slide 上下文始终自动注入**，
+  面板上不再有「上下文」说明行与开关；回复里的 ` ```json {"ops":[…]} ` 直接改 deck）；
+  概要模式（消息 = `outline_msgs`，同样不显示上下文说明行；回复里的 ` ```markdown ` 整篇替换概要）。
+  两个模式的消息列表、清空按钮、上下文都各自独立。
+
+## API Key 的显示与保护（配置 → 大模型配置…）
+
+- **界面只显示打码串**：`store::mask_secret(key)` = 头 4 位 + 8 个 `*` + 尾 4 位（`sk-b********74f2`），
+  长度 ≤8 的整串打码，空则显示「未设置」。打码串只出现在输入框的 **placeholder** 里
+  （「已保存 sk-b********74f2 · 留空保持不变，粘贴新 Key 即覆盖」），弹窗上没有额外说明行。
+- **真 Key 不进任何输入框**，所以选中/复制拿不到（输入框打开时是空的）。这是「不可复制」的实现方式，
+  比 `InputState::masked(true)` 更彻底 —— 打码显示只是看不见，值仍在控件里就能被 `⌘A ⌘C` 复制出来。
+- **留空保存 = 保持现有 Key**（绝不用界面上的掩码串覆盖真值）；**粘贴新 Key 保存 = 覆盖**。
+- 「清除已保存的 Key」按钮：置 `pending_clear_key`，下一次 `render` 里清空并落盘
+  （配置弹窗的 `on_click` 拿不到 `Window/Context`，和「覆盖并生成」用同一套 pending 手法）。
+- 落盘是明文 `gpui-demo/.hppt-ide/config.json`（仍 chmod 600），只在发给模型接口时作 `Authorization: Bearer` 用。
+  → 配置文件跟着工程目录走（可以进 git）；旧版本存过的 `~/.hppt-ide/config.json` 会在首次读取时**自动迁移**一份到工程目录。
+- 单测：`ops_tests::mask_secret_hides_the_middle`（头尾保留 / 中间星号 / 短串全码 / 空 → 未设置）。
+
+## AI Chat 面板（② 工程）交互细节
+
+- **自动滚到底**：消息列表挂 `ScrollHandle`（`chat_scroll`），发消息 / 收到回复 / 出错都在同一个 update 里
+  `scroll_to_bottom()`，不用手动拖滚动条。
+- **回复状态提示**：发送后底部出现「AI 正在思考…」，回复到达后换成「✓ AI 已回复 · N 字」（`chat_busy` /
+  `chat_reply_note`，发下一条时清空）；状态栏那份提示保留。
+- **上下文 = 一个 Tag，只保留最新**：在预览里点选中框右上角小圆点加入上下文时，`keep_only_ctx()`
+  **清空旧的全部**只留这一个（不再累积）；面板顶部显示 `上下文 [s1-e3 · text「…」]  ×`，
+  点 `×`（`ctx-clear`）直接移除。发请求时它进 `build_chat_context` 的「用户点选加入的元素」段。
+- 单测：`ops_tests::ctx_keeps_only_the_latest_element`（替换 / 重复加入 / 清空）。
+
+## 配置文件在哪（工程目录，不是用户目录）
+
+```rust
+store::config_path()      // → gpui-demo/.hppt-ide/config.json
+```
+
+- 用 `CARGO_MANIFEST_DIR`（编译期工程目录）拼出来，**不受启动时 cwd 影响**；`$HPPT_CONFIG` 可以整体覆盖路径（测试/临时切换用）。
+- 里面是 `AiConfig { base_url, api_key, model, system_prompt, outline_prompt, deck_prompt }`，写盘后 chmod 600。
+- **一次性迁移**：如果工程目录里还没有配置、而 `~/.hppt-ide/config.json` 存在（旧版本存的），`load_config()` 会读旧的并把它写到工程目录，已有的 API Key / 提示词不丢。
+- 单测：`ops_tests::config_lives_in_the_project_dir`（断言路径在工程目录下、不在用户目录）。
+
+## 提示词设置（配置 → 提示词配置…）
+
+`配置` 菜单分两个弹窗：**大模型配置…**（接口地址 / API Key / 模型，`ai_config_dialog`）
+与 **提示词配置…**（`prompt_config_dialog`，Action `PromptConfig`）。
+
+提示词弹窗里是**三段**多行输入框，每段各带一个「恢复默认」按钮；保存时只改这三段，
+接口地址 / API Key / 模型原样保留（反过来在大模型配置里保存也只改那三项）。
+
+| 字段 | 用在哪 | 拼在哪 | 默认值（`store::DEFAULT_*`） |
+| --- | --- | --- | --- |
+| `system_prompt` | 全局，两阶段都带 | `call_model` 里 system 消息开头 | `DEFAULT_SYSTEM_PROMPT`：「你是 my-hppt-ide（HTML 幻灯片编辑器）里的助手，回答尽量简短、可执行。」 |
+| `outline_prompt` | ① 概要 | `build_outline_context` 最前面 → 再 `OUTLINE_GUIDE` → 再当前 Markdown | `DEFAULT_OUTLINE_PROMPT`：润色原则（改写口语化表达、每页 3–5 条要点、每条 ≤20 字、保持 `#/##/###` 层级、不编造数据） |
+| `deck_prompt` | ② 工程 | `build_chat_context` 最前面 → 再压缩版 schema → 再全部 slides → 再 `OPS_GUIDE` | `DEFAULT_DECK_PROMPT`：美化原则（96px 边距 + 8 倍数栅格、每页 ≤6 元素、标题 40–64px / 正文 24–28px、只用 `var(--fg/--muted/--accent)`、强调用命名样式类而不是堆特效、交互只用 `action/foldable/states/step`） |
+
+```
+system 消息 =  system_prompt  +  "\n\n"  +  [ 概要/工程提示词  →  机器协议  →  上下文数据 ]
+```
+
+- **机器协议**（`OUTLINE_GUIDE` / `OPS_GUIDE`）固定写在代码里：它决定回复格式（` ```markdown ` / ` ```json {"ops":[…]} `），
+  改坏程序就解析不了；三段提示词只负责「怎么写得更好」（界面上只列三段输入框，不写这类说明文字）。
+- ② 的 Schema 上下文**一直注入**（没有开关）；`deck_prompt` 与它一起发。
+- 存盘：三个字段都带 `#[serde(default)]`，旧 `config.json` 直接兼容（缺字段 = 用默认值）。
+- 单测：`ops_tests::prompts_are_split_per_stage_and_ordered`（顺序：提示词 → 协议 → 数据；两个阶段的提示词互不串味）、
+  `ops_tests::ai_config_prompts_default_and_compat`（默认值 + 旧 JSON 兼容 + 往返）。
 
 ## 开发验证：driver
 
 ```bash
 cargo build --features driver
 GPUI_KIT_DRIVER=socket:/tmp/ide.sock ./target/debug/gpui-kit-demo &
-printf 'find role:button\nclick label:新建\nscreenshot /tmp/x.png\nquit\n' | nc -U /tmp/ide.sock
+printf 'find role:button\nclick id:stage-primary\nscreenshot /tmp/x.png\nquit\n' | nc -U /tmp/ide.sock
+
+python3 ../bench/check_flow.py     # 三阶段流程回归（24 项断言：阶段条/工具栏/产物/③ 顶条）
 ```
+
+> driver 语法备忘：`click x y`（**不是** `x: y:`）；`key secondary-enter`；`wait 600`（毫秒）；`screenshot 路径`。
+> `find` 只能看到**交互元素**（按钮/输入框/菜单项），纯 `Label` 静态文本不在无障碍树里 —— 需要被断言的
+> 文字就要做成按钮（如 ① 的「概要体检」行）。
+> `key` 组合键在无焦点时不会派发，脚本里验证快捷键请改用菜单项或按钮（同一套 Action）。
 
 `find` 可以按 `label:`（按钮、输入框的 placeholder 都能定位），`click` / `type` / `key` / `drag` 驱动真实窗口。
 只在 debug 构建且设了 `GPUI_KIT_DRIVER` 才启用，发布构建不会带上（除非显式开 `driver-in-release`）。
@@ -442,5 +579,13 @@ printf 'find role:button\nclick label:新建\nscreenshot /tmp/x.png\nquit\n' | n
 
 ## 相关文档
 
-- [`docs/ppt-editor-feature-research.md`](../docs/ppt-editor-feature-research.md) — 功能调研与路线图（9 个功能域、Phase 0–8）
-- [`docs/assumption-validation.md`](../docs/assumption-validation.md) — 四个架构假设的验证报告（A1–A4 实测数据）
+### 需求与设计文档（`design/`）
+
+- [`design/requirements/ppt-editor-feature-research.md`](../design/requirements/ppt-editor-feature-research.md) — 功能调研与路线图（9 个功能域、Phase 0–8）
+- [`design/requirements/interactive-slides-gap.md`](../design/requirements/interactive-slides-gap.md) — 参考文件功能盘点与差距分析（含 schema 增补提案）
+- [`design/requirements/assumption-validation.md`](../design/requirements/assumption-validation.md) — 四个架构假设的验证报告（A1–A4 实测数据）
+- [`design/designs/design-schemes-plan.md`](../design/designs/design-schemes-plan.md) — 设计方案（Design Schemes）规划
+
+### 技术规范（`docs/`）
+
+- [`docs/deck-schema.md`](../docs/deck-schema.md) — 工程文件 JSON Schema 总结（机器可读版：[`deck.schema.json`](../docs/deck.schema.json)）

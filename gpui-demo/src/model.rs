@@ -44,6 +44,10 @@ pub struct Deck {
     /// 自动播放（`P` 键 / 播放按钮）
     #[serde(default)]
     pub autoplay: Autoplay,
+    /// 概要大细（Markdown 文本）：**内容层的真相**，随工程一起保存/打开。
+    /// 空字符串不序列化，旧工程文件无需迁移。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outline: String,
     #[serde(default)]
     pub slides: Vec<Slide>,
 }
@@ -631,6 +635,7 @@ impl Default for Deck {
             chrome: Chrome::default(),
             transition: Transition::default(),
             autoplay: Autoplay::default(),
+            outline: String::new(),
             slides: Vec::new(),
         }
     }
@@ -1229,6 +1234,37 @@ impl Deck {
 
 // ───────────────────────────── 导入 ─────────────────────────────
 
+/// 概要模式（新建 PPT 概要）的预填骨架：3 页，`#` / `##` 各起一页。
+pub fn outline_template() -> &'static str {
+    "# 未命名演示\n\n一句话说明这次分享的主题。\n\n## 第一页标题\n\n- 要点一\n- 要点二\n\n## 第二页标题\n\n- 要点一\n- 要点二\n"
+}
+
+/// 概要里的页数：与 `slides_from_markdown` 同一套规则（`#` / `##` / `###` 且后跟一个空格）。
+pub fn outline_heading_count(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+            (1..=3).contains(&hashes) && trimmed[hashes..].starts_with(' ')
+        })
+        .count()
+}
+
+/// 概要的第一个标题（去掉 `#`），作为工程 `meta.title`；没有标题时返回 None。
+pub fn outline_first_title(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if (1..=3).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+            let t = trimmed[hashes..].trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Markdown 大纲 → 页列表：`#` / `##` / `###` 各起一页，其后到下一个标题之间的文字作正文。
 /// 标题前的正文（可能没有标题）会被忽略。
 pub fn slides_from_markdown(text: &str) -> Vec<Slide> {
@@ -1261,6 +1297,97 @@ pub fn slides_from_markdown(text: &str) -> Vec<Slide> {
             make_slide("content", &id, &title, &body_text)
         })
         .collect()
+}
+
+/// 概要字符数上限（超出拒绝保存）：64k 字符已经能写一本书的提纲
+pub const OUTLINE_MAX_CHARS: usize = 64_000;
+
+/// 概要体检结果（阶段① 底部那一行 + 生成守卫用它）
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutlineStats {
+    /// 能开一页的标题数（`#` / `##` / `###` + 空格）
+    pub pages: usize,
+    /// `- ` / `* ` / `1. ` 开头的要点行数
+    pub bullets: usize,
+    /// 提醒（如「第 12 行：`##标题` 缺空格」）
+    pub warnings: Vec<String>,
+}
+
+/// 概要体检：页数 / 要点数 / 告警。规则与 `slides_from_markdown` 完全一致。
+pub fn outline_stats(text: &str) -> OutlineStats {
+    let mut st = OutlineStats::default();
+    for (i, line) in text.lines().enumerate() {
+        let no = i + 1;
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if hashes > 0 {
+            if hashes > 3 {
+                // 4 个及以上 `#`：只是页内小节，不算开页
+            } else if trimmed[hashes..].starts_with(' ') {
+                if trimmed[hashes..].trim().is_empty() {
+                    st.warnings
+                        .push(format!("第 {no} 行：标题后面没有文字，不会开页"));
+                } else {
+                    st.pages += 1;
+                }
+            } else {
+                st.warnings.push(format!(
+                    "第 {no} 行：`#` 后面少了空格（应为 `{} 标题`）",
+                    "#".repeat(hashes)
+                ));
+            }
+            continue;
+        }
+        let is_bullet = trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed
+                .split_once(". ")
+                .map(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false);
+        if is_bullet {
+            st.bullets += 1;
+        }
+    }
+    if st.pages == 0 {
+        st.warnings
+            .push("还没有任何标题页：写一行 `## 标题` 就能开一页".to_string());
+    }
+    st
+}
+
+/// 从幻灯片反推概要（阶段①「回读」的最后一道退路）：
+///
+/// 每页一行 `## 页标题`，该页每个文本元素一行 `- 文字`。
+/// 不用 `#`（`#` 在解析规则里也会开一页，会多出一页）。
+pub fn outline_from_deck(deck: &Deck) -> String {
+    let mut out = String::new();
+    for (i, slide) in deck.slides.iter().enumerate() {
+        let name = slide.short_title_max(40);
+        let name = if name.is_empty() || name == "(无标题)" {
+            format!("第 {} 页", i + 1)
+        } else {
+            name
+        };
+        out.push_str(&format!("## {name}\n\n"));
+        let mut any = false;
+        for el in &slide.elements {
+            if let Props::Text { text, .. } = &el.props {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!("- {line}\n"));
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            out.push_str("- \n");
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string() + "\n"
 }
 
 // ───────────────────────────── 文件后缀判断 ─────────────────────────────
@@ -1405,6 +1532,15 @@ pub fn validate(deck: &Deck) -> Vec<String> {
 
     if deck.slides.is_empty() {
         errs.push("演示里没有任何幻灯片".to_string());
+    }
+    if deck.outline.chars().count() > OUTLINE_MAX_CHARS {
+        errs.push(format!(
+            "概要太长（{} 字符，上限 {OUTLINE_MAX_CHARS}）",
+            deck.outline.chars().count()
+        ));
+    }
+    if deck.outline.contains('\u{0}') {
+        errs.push("概要里有非法字符（NUL）".to_string());
     }
 
     let mut slide_ids = std::collections::HashSet::new();
@@ -1824,6 +1960,20 @@ mod tests {
     }
 
     #[test]
+    fn outline_template_is_valid_and_countable() {
+        let tpl = outline_template();
+        // 模板本身就能导出 3 页
+        assert_eq!(outline_heading_count(tpl), 3);
+        assert_eq!(slides_from_markdown(tpl).len(), 3);
+        assert_eq!(outline_first_title(tpl).as_deref(), Some("未命名演示"));
+        // 没有标题 / 标题没空格 → 不算
+        assert_eq!(outline_heading_count("就是一段话\n#没有空格"), 0);
+        assert_eq!(outline_first_title("没有标题"), None);
+        // 四级标题不算页，与 slides_from_markdown 一致
+        assert_eq!(outline_heading_count("# A\n#### 不算\n### C"), 2);
+    }
+
+    #[test]
     fn markdown_import_splits_by_heading() {
         let md = "# 第一章\n\n正文 A\n第二行\n\n## 第二章\n内容 B\n### 小节 C\n";
         let slides = slides_from_markdown(md);
@@ -1840,6 +1990,59 @@ mod tests {
         let mut d = new_deck();
         d.slides = slides;
         assert_eq!(validate(&d), Vec::<String>::new());
+    }
+
+    #[test]
+    fn outline_stats_counts_and_warns() {
+        let tpl = outline_template();
+        let st = outline_stats(tpl);
+        assert_eq!(st.pages, 3, "模板 3 页");
+        assert_eq!(st.bullets, 4, "模板 4 条要点");
+        assert!(st.warnings.is_empty(), "模板无告警：{:?}", st.warnings);
+
+        // `##标题` 缺空格 → 不开页 + 告警
+        let st2 = outline_stats("# 标题\n##第一页\n- a\n");
+        assert_eq!(st2.pages, 1);
+        assert_eq!(st2.bullets, 1);
+        assert_eq!(st2.warnings.len(), 1);
+        assert!(st2.warnings[0].contains("少了空格"), "{:?}", st2.warnings);
+
+        // 空概要：0 页 + 提示
+        let st3 = outline_stats("   \n\n");
+        assert_eq!(st3.pages, 0);
+        assert!(st3.warnings.iter().any(|w| w.contains("还没有任何标题页")));
+    }
+
+    #[test]
+    fn outline_from_deck_roundtrip() {
+        // new_deck 的 3 页 → 反推概要 → 再解析，页数与标题一致
+        let d = new_deck();
+        let md = outline_from_deck(&d);
+        let back = slides_from_markdown(&md);
+        assert_eq!(back.len(), d.slides.len(), "页数应一致：\n{md}");
+        for (a, b) in d.slides.iter().zip(back.iter()) {
+            assert_eq!(a.short_title_max(40), b.short_title_max(40), "标题应一致：\n{md}");
+        }
+        // 每行都能被重新解析成要点 → 至少包含每页的文本
+        assert!(md.starts_with("## "), "每页一个 `## 标题`：\n{md}");
+    }
+
+    #[test]
+    fn deck_outline_field_roundtrips_json() {
+        let mut d = new_deck();
+        d.outline = "# T\n\n## A\n- x\n".to_string();
+        let json = serde_json::to_string(&d).unwrap();
+        let back: Deck = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.outline, d.outline);
+        // 空概要不写进 JSON（旧文件天然兼容）
+        let mut e = new_deck();
+        e.outline = String::new();
+        let json2 = serde_json::to_string(&e).unwrap();
+        assert!(!json2.contains("\"outline\":\""), "{json2}");
+        // 超长被 validate 拒绝
+        let mut big = new_deck();
+        big.outline = "a".repeat(OUTLINE_MAX_CHARS + 1);
+        assert!(validate(&big).iter().any(|e| e.contains("概要太长")));
     }
 
     #[test]

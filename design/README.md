@@ -1,0 +1,37 @@
+# 需求与设计文档
+
+开发过程中的**需求文档**与**设计文档**统一存放在本目录。技术规范（schema 等）留在 `docs/`。
+
+## 目录约定
+
+| 目录 | 内容 | 典型文档 |
+| --- | --- | --- |
+| `requirements/` | 需求相关：功能调研、竞品盘点、差距分析、假设验证、路线图 | 要做什么、为什么做、优先级 |
+| `designs/` | 设计相关：方案规划、架构/交互设计、取舍与风险 | 怎么做、为什么这么做 |
+| `plan/` | 实施清单：可勾选的任务清单（WBS），与 `designs/` 一一对应，带验收与门禁 | 先做什么、怎么验收 |
+
+- 机器可读的规范与数据（如 `docs/deck.schema.json`）放 `docs/`，不放进本目录。
+- 文件名用小写连字符（`design-schemes-plan.md`），一篇文档一个主题，只新增不覆盖历史结论；结论变更写在文档顶部的「结论先行」区块。
+
+## 索引
+
+### 需求（`requirements/`）
+
+- [ppt-editor-feature-research.md](./requirements/ppt-editor-feature-research.md) — PPT 类编辑器功能调研与规划：9 个功能域、约 130 条能力、Phase 0–8 路线图。
+- [interactive-slides-gap.md](./requirements/interactive-slides-gap.md) — 参考交互式幻灯片文件的功能盘点、与现有实现的能力差距、schema 增补提案。
+- [assumption-validation.md](./requirements/assumption-validation.md) — 架构假设 A1–A4 的最小原型验证报告（结论：全部成立，A1 部分成立并推翻原生覆盖层设想）。
+- [outline-mode-plan.md](./requirements/outline-mode-plan.md) — 「新建 PPT 概要」模式的实施计划与已确认决策（已实现的最小版本）。
+
+### 设计（`designs/`）
+
+- [design-schemes-plan.md](./designs/design-schemes-plan.md) — 多套可切换观感方案（Design Schemes）的术语、schema 与渲染设计。
+- [outline-editor-design.md](./designs/outline-editor-design.md) — 大纲的数据模型（`deck.outline`）、Markdown 方言解析/反序列化、同步计划 `plan_sync`/`apply_sync`、视图与 AI 对话设计、风险与分阶段实施。
+- [three-stage-flow.md](./designs/three-stage-flow.md) — 三阶段流程（① 概要 → ② schema 拖拽编辑 → ③ 预览导出）：产物链、`Stage` 状态机、统一外壳与阶段条、WebView 显隐单点化、分阶段实施计划。
+
+### 实施清单（`plan/`）
+
+- [three-stage-flow-tasks.md](./plan/three-stage-flow-tasks.md) — 三阶段流程的 26 项任务清单（P0–P4，每期有门禁、验收命令、风险与回滚）。
+
+## 相关
+
+- [docs/deck-schema.md](../docs/deck-schema.md) — 工程文件 JSON Schema 技术规范（真相来源：`gpui-demo/src/{model,render}.rs`）。

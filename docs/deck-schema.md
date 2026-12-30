@@ -46,6 +46,7 @@
 | `theme` | object | 否 | 见下 | 主题（输出成 CSS 变量） |
 | `css` | string | 否 | `""` | 用户 CSS，随工程保存、导出时带上 |
 | `js` | string | 否 | `""` | 用户 JS，每次渲染后重跑、导出时执行 |
+| `outline` | string | 否 | `""` | 概要（Markdown 文本，**内容层真相**）；空字符串不写进 JSON；上限 64000 字符，见 §2.15 |
 | `slides` | array | 否 | `[]` | **至少 1 页**（`validate` 检查） |
 | `styles` | object | 否 | `{}` | **命名样式（类）**：名字 → CSS 声明表，见 §2.6；空时不出现在 JSON 里 |
 | `chrome` | object | 否 | 全开（六项默认都 true） | 放映界面开关：`progress` / `dots` / `counter` / `nav` / `outline` / `hint`，见 §2.7 |
@@ -438,6 +439,20 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | --- | --- |
 | 点击分区 | 点击 **左 32%** 宽度 → 上一页；其余 → 下一页；点 chrome（nav/圆点/目录/计数/按钮）不翻页 |
 | 触摸滑动 | 单指 `touchstart/touchend`，横向位移 ≥ 56px 且 |dx|>|dy| → 左滑下一页 / 右滑上一页 |
+
+### 2.15 概要（`deck.outline`）
+
+**大纲是内容层的真相（Markdown 文本），幻灯片是呈现层的真相（元素 JSON）。**
+
+- 字段：`deck.outline: string`（默认 `""`，空则不序列化）；随工程一起保存/打开。
+- 方言（与 `model::slides_from_markdown` 完全一致）：`#` / `##` / `###` **后跟一个空格**各起一页，
+  其后到下一个标题之间的文字作正文；`####` 及更深不算开页。
+- 解析统计：`model::outline_stats(&str) -> OutlineStats { pages, bullets, warnings }`
+  （告警：`##标题` 缺空格、标题后没文字、没有任何标题页）。
+- 反推：`model::outline_from_deck(&Deck) -> String` —— 每页 `## {页标题}`，该页每个文本元素一行 `- {文字}`
+  （不用 `#`，因为 `#` 也会开一页，会多出一页）。
+- 校验：`outline` 字符数 ≤ `OUTLINE_MAX_CHARS`（64 000）；不含 NUL。
+- 导出件不受影响：`render.rs` 不读 `outline`。
 
 ## 3. 校验规则（`validate()`）
 
