@@ -9,10 +9,9 @@
   "required": [],
   "properties": {
     "version": {
-      "type": "integer",
-      "const": 1,
-      "default": 1,
-      "description": "格式版本，目前恒为 1"
+      "type": "string",
+      "default": "0.1.0",
+      "description": "工程文件格式版本（字符串，与 deck.schema.json 根级 version 同步；旧文件里的整数 1 加载时等价于 0.1.0）"
     },
     "meta": {
       "$ref": "#/$defs/Meta"
@@ -250,6 +249,23 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "headings": {
+          "type": "object",
+          "default": {},
+          "description": "标题默认排版（h1–h5）：键只能是 h1/h2/h3/h4/h5，值是 StyleMap（只写要改的属性）。缺省用内置默认：h1 56px/800、h2 40px/800、h3 30px/700、h4 24px/700、h5 20px/600，字体 var(--font-heading)、颜色 var(--fg)（h5 用 var(--muted)）",
+          "propertyNames": {
+            "enum": [
+              "h1",
+              "h2",
+              "h3",
+              "h4",
+              "h5"
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/StyleMap"
+          }
         }
       }
     },
@@ -283,11 +299,11 @@
       "properties": {
         "heading": {
           "type": "string",
-          "default": "system-ui, -apple-system, \"PingFang SC\", sans-serif"
+          "default": "system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Arial, \"PingFang SC\", \"Hiragino Sans GB\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Noto Sans SC\", sans-serif"
         },
         "body": {
           "type": "string",
-          "default": "system-ui, -apple-system, \"PingFang SC\", sans-serif"
+          "default": "system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Arial, \"PingFang SC\", \"Hiragino Sans GB\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Noto Sans SC\", sans-serif"
         }
       }
     },
@@ -419,6 +435,10 @@
         "focusGroup": {
           "type": "string",
           "description": "聚焦分组：同组元素一起高亮/一起淡化（扁平模型里“卡片=底+文字”靠它）"
+        },
+        "hoverGroup": {
+          "type": "string",
+          "description": "hover 分组：同一组的元素一起进入 hover 态（悬停任一成员，全组各套用自己的 states.hover）。扁平模型里让「卡片的文字被 hover 时整张卡片也亮」靠它；留空 = 只有自己被 hover"
         },
         "foldable": {
           "$ref": "#/$defs/Foldable",
@@ -642,7 +662,8 @@
           "filter",
           "backdrop-filter",
           "clip-path",
-          "isolation"
+          "isolation",
+          "pointer-events"
         ]
       },
       "additionalProperties": {
@@ -896,7 +917,8 @@
               "transform",
               "translate",
               "scale",
-              "rotate"
+              "rotate",
+              "pointer-events"
             ]
           },
           "additionalProperties": {
@@ -993,7 +1015,8 @@
               "transform",
               "translate",
               "scale",
-              "rotate"
+              "rotate",
+              "pointer-events"
             ]
           },
           "additionalProperties": {

@@ -1,11 +1,36 @@
 # 基准对比（参考样例 vs 我们的导出）
 
-> **CI 入口**：`python3 bench/run_all.py` —— 重建全部基准 deck → 重新导出 → 跑 6 组检查 + Rust 单测 →
-> 写 `bench/report-summary.md`，任何一项失败即非 0 退出。GitHub Actions 见 `.github/workflows/ci.yml`。
+> **CI 入口**：`python3 bench/run_all.py` —— 重建全部基准 deck → 重新导出 → 跑 13 组检查 + Rust 单测 →
+> 写 `bench/reports/report-summary.md`，任何一项失败即非 0 退出。GitHub Actions 见 `.github/workflows/ci.yml`。
 
 
 用参考样例 `示例-交互式幻灯片.html`（25 页 / 6 种页型 / 完整 chrome）当基准：
 从它抽出结构 → 生成我们的 deck → 导出 → 两边都用 Chrome 无头跑同一套探针，逐项比对放映行为。
+
+## 目录结构
+
+```
+bench/
+├── run_all.py            唯一入口（生成 → 构建 → 导出 → 检查 → 汇总）
+├── common.py             目录约定 + Chrome/参考样例/导出二进制
+├── fixtures/             输入：reference-slide.html（参考样例，唯一真源）
+├── extract/              extract_reference.py：fixtures → build/reference.json
+├── decks/                build_*.py：build/reference.json → build/*.hppt.json（5 个基准 deck）
+├── checks/               check_*.py / compare*.py：build/*.export.html → reports/report-*.md
+├── app/                  check_flow.py：GPUI 桌面三阶段流程回归（手动跑，不在 CI）
+├── feature/              按 schema 功能归置的样例（**纳入 git**，见 feature/README.md）
+│   └── interaction/      interact.hppt.json + interact.export.html + README.md（点击顺序 / hover）
+├── reports/              检查报告（纳入 git，每次 run_all 重写）
+├── docs/                 reference-schema.md（逐页还原的配方与 schema 增补）
+└── build/                其余基准的中间产物（**忽略**，run_all 每次重建）：*.hppt.json / *.export.html
+                          / harness-*.html / pages/*.png / chrome-*.png / reference.json
+```
+
+`feature/<name>/` 的产物**纳入 git**（跟 reports/ 一样），由 `run_all` 重写而不是忽略；
+目前只有 `feature/interaction/`。目录约定与索引见 [`feature/README.md`](./feature/README.md)。
+
+脚本里的路径一律从 `common.py` 取（`build()` / `report()` / `export_html()` / `deck()`），
+不要在脚本里手写 `bench/` 相对路径。
 
 ## 一键回归（run_all）
 
@@ -19,11 +44,12 @@ HPPT_SKIP_BUILD=1 python3 bench/run_all.py   # 跳过 cargo build
 
 它做的事（顺序有意义）：
 
-1. **生成器**：`extract_reference.py` → `build_bench_deck.py` / `build_reference_deck.py` / `build_steps_deck.py` / `build_s5_deck.py`
+1. **生成器**：`extract/extract_reference.py` → `decks/build_{bench,reference,steps,s5,interact}_deck.py`
 2. **构建**：`cargo build --bin hppt-export`（无 GUI 的导出器）
 3. **单测**：`cargo test --bin hppt-export`（8 个 model 测试，几秒）
-4. **重新导出** 4 份基准 HTML —— **必须先导出再比对**：踩过「导出产物是旧的 → 对照结果假阳性」的坑
-5. **6 组检查**：参考样例对照 / 步骤 / 自动播放 / 主题 / 交互 / 逐页还原
+4. **重新导出** 5 份基准 HTML —— **必须先导出再比对**：踩过「导出产物是旧的 → 对照结果假阳性」的坑
+5. **13 组检查**：参考样例对照 / 步骤 / 自动播放 / 主题 / 交互 / 点击顺序+hover / 逐页还原 /
+   编辑层 / 留边 / 目录滚动 / chrome / goto / 外观方案
 
 | 步骤 | 当前 |
 | --- | --- |
@@ -32,6 +58,7 @@ HPPT_SKIP_BUILD=1 python3 bench/run_all.py   # 跳过 cargo build
 | 自动播放 `check_autoplay.py` | 20 / 20 |
 | 主题与防闪 `check_theme.py` | 17 / 17 |
 | 交互 + 触摸 + 回退 `check_s5.py` | 31 / 31 |
+| 点击顺序 + hover `check_interact.py` | 52 / 52 |
 | 逐页还原 `compare_pages.py` | 文本覆盖 100%（25/25 页），平均差异 2.7% |
 | Rust 单测 `cargo test` | 8 / 8 |
 
@@ -42,16 +69,16 @@ HPPT_SKIP_BUILD=1 python3 bench/run_all.py   # 跳过 cargo build
 
 ```bash
 # 0) 参考样例：把上传的示例文件放到 /tmp/ref-slide.html（或传参）
-python3 bench/extract_reference.py /tmp/ref-slide.html   # → bench/reference.json
+python3 bench/extract/extract_reference.py /tmp/ref-slide.html   # → bench/build/reference.json
 
 # 1) 结构 → 我们的 deck（25 页，同页型/标题/文本/双主题色/chrome 开关）
-python3 bench/build_bench_deck.py                        # → bench/bench.hppt.json
+python3 bench/decks/build_bench_deck.py                        # → bench/build/bench.hppt.json
 
 # 2) 无界面导出（和 GUI 的「导出」按钮走同一个 render::export_document）
-cd gpui-demo && cargo run --bin hppt-export -- ../bench/bench.hppt.json ../bench/bench.export.html && cd ..
+cd src && cargo run --bin hppt-export -- ../bench/build/bench.hppt.json ../bench/build/bench.export.html && cd ..
 
 # 3) 对比（20 项检查）
-python3 bench/compare.py                                 # → bench/report.md
+python3 bench/checks/compare.py                                 # → bench/reports/report.md
 ```
 
 ## 对比怎么做
@@ -86,9 +113,9 @@ python3 bench/compare.py                                 # → bench/report.md
 `s2` 的行为参考文件里只由自动播放驱动（要等 S3 才能两边对照），所以 S2 用**自检**：
 
 ```bash
-python3 bench/build_steps_deck.py     # 3 页：reveal / focus+spotlight / 普通
-cd gpui-demo && cargo run --bin hppt-export -- ../bench/steps.hppt.json ../bench/steps.export.html && cd ..
-python3 bench/check_steps.py          # 30 项断言 → bench/report-steps.md
+python3 bench/decks/build_steps_deck.py     # 3 页：reveal / focus+spotlight / 普通
+cd src && cargo run --bin hppt-export -- ../bench/build/steps.hppt.json ../bench/build/steps.export.html && cd ..
+python3 bench/checks/check_steps.py          # 30 项断言 → bench/reports/report-steps.md
 ```
 
 覆盖：过渡参数落到 CSS（`--t-dist=14px`、`transition-duration=0.34s`、`opacity+transform`）、
@@ -98,12 +125,12 @@ reveal 起始全隐藏 / 每按一次多亮一组 / 走完才翻页、focus 进�
 > 探针里有一个 headless 陷阱：`--virtual-time-budget` 下 CSS 过渡不会推进，
 > 所以先读过渡参数，再注入 `*{transition:none!important}` 只测最终态（脚本里已处理）。
 
-当前 **30 / 30 通过**（`bench/report-steps.md`）。
+当前 **30 / 30 通过**（`bench/reports/report-steps.md`）。
 
 ## S3 专项检查（自动播放）
 
 ```bash
-python3 bench/check_autoplay.py     # 20 项断言 → bench/report-autoplay.md
+python3 bench/checks/check_autoplay.py     # 20 项断言 → bench/reports/report-autoplay.md
 ```
 
 覆盖：`P` 开始/暂停/恢复、按 P 立即亮第一组、每 0.6s 进一组、步骤走完 + `slideDelay` 才翻页、
@@ -112,7 +139,7 @@ focus 页进入即全部在场并轮流高亮、暂停 2s 完全不动、到末�
 ## S4 专项检查（主题）
 
 ```bash
-python3 bench/check_theme.py        # 17 项断言 → bench/report-theme.md
+python3 bench/checks/check_theme.py        # 17 项断言 → bench/reports/report-theme.md
 ```
 
 从 steps deck 派生两个变体（`mode=light`，`remember=true/false`）导出后各跑一遍：
@@ -125,9 +152,9 @@ python3 bench/check_theme.py        # 17 项断言 → bench/report-theme.md
 ## S5 专项检查（交互 + 触摸 + 回退）
 
 ```bash
-python3 bench/build_s5_deck.py      # 3 页：点击聚焦 / goto / 折叠 + 交互态
-cd gpui-demo && cargo run --bin hppt-export -- ../bench/s5.hppt.json ../bench/s5.export.html && cd ..
-python3 bench/check_s5.py           # 31 项断言 → bench/report-s5.md
+python3 bench/decks/build_s5_deck.py      # 3 页：点击聚焦 / goto / 折叠 + 交互态
+cd src && cargo run --bin hppt-export -- ../bench/build/s5.hppt.json ../bench/build/s5.export.html && cd ..
+python3 bench/check_s5.py           # 31 项断言 → bench/reports/report-s5.md
 ```
 
 覆盖：点卡片文字 → focusGroup 两个元素一起 `.active`、其它卡片淡化 `.34`、再点取消；
@@ -136,15 +163,39 @@ python3 bench/check_s5.py           # 31 项断言 → bench/report-s5.md
 
 `compare.py` 也新增了 2 项对照（左 32% 回退 / 右区前进），共 26 项。
 
-## 逐页还原（S7）
+## 点击顺序 + hover（interact deck）
 
-`bench/reference.hppt.json` 是「参考样例 → 我们的 schema」的完整还原（25 页 / 324 元素）：
+`bench/decks/build_interact_deck.py` 生成 6 页（s1/s2/s3/s6/s4/s5）：
 
 ```bash
-python3 bench/extract_reference.py /tmp/ref-slide.html   # 抽 25 页结构+文本 → reference.json
-python3 bench/build_reference_deck.py                    # → reference.hppt.json
-cd gpui-demo && cargo run --bin hppt-export -- ../bench/reference.hppt.json ../bench/reference.export.html && cd ..
-python3 bench/compare_pages.py                           # → report-pages.md + pages/pNN-side.png
+python3 bench/decks/build_interact_deck.py   # → bench/feature/interaction/interact.hppt.json
+cd src && cargo run --bin hppt-export -- ../bench/feature/interaction/interact.hppt.json ../bench/feature/interaction/interact.export.html && cd ..
+python3 bench/checks/check_interact.py       # 52 项断言 → bench/reports/report-interact.md
+```
+
+覆盖：reveal 点击顺序（`stepEffect` 交替 fade-up/fade/none）、focus 点击顺序（逐组高亮、其余淡化 .34）、
+4 种 hover + 文字 hover 落到 CSS、`hoverGroup`（`:has()` 整组联动）与 `pointer-events:none` 穿透、
+卡片点击联动（同 `focusGroup` 的底 + 文字一起 `.active`）、以及 `autoplay.slides.s5.order=[3,1,2]`
+对播放顺序与间隔的真实影响。当前 **52 / 52**。
+
+## 桌面流程回归（app/check_flow.py）
+
+```bash
+python3 bench/app/check_flow.py     # 不在 run_all 里：需要 --features driver 起真实窗口，比较慢
+```
+
+走「① 概要 → ② 工程 → ③ 预览导出」全链路（阶段条/画布工具栏/菜单新建/生成演示落盘/预览导出/返回编辑），
+断言关键控件与 `decks/*.hppt.json` 产物。
+
+## 逐页还原（S7）
+
+`bench/build/reference.hppt.json` 是「参考样例 → 我们的 schema」的完整还原（25 页 / 324 元素）：
+
+```bash
+python3 bench/extract/extract_reference.py /tmp/ref-slide.html   # 抽 25 页结构+文本 → reference.json
+python3 bench/decks/build_reference_deck.py                    # → reference.hppt.json
+cd src && cargo run --bin hppt-export -- ../bench/build/reference.hppt.json ../bench/build/reference.export.html && cd ..
+python3 bench/checks/compare_pages.py                           # → report-pages.md + pages/pNN-side.png
 ```
 
 当前：**文本覆盖 100%（25/25 页）**、平均差异像素 2.6%。配方与 schema 增补见
@@ -153,7 +204,7 @@ python3 bench/compare_pages.py                           # → report-pages.md +
 ## 编辑层检查（预览壳）
 
 ```bash
-python3 bench/check_edit.py      # 6 项：适应窗口/100%/150%/回退 拖拽 + 滚轮平移 + 选中自动入视野
+python3 bench/checks/check_edit.py      # 6 项：适应窗口/100%/150%/回退 拖拽 + 滚轮平移 + 选中自动入视野
 ```
 
 用 `hppt-export --preview <deck> <out.html> [slide]` 导出**预览壳**（页内编辑层），注入 `window.ipc` 桩后
@@ -170,24 +221,31 @@ python3 bench/check_edit.py      # 6 项：适应窗口/100%/150%/回退 拖拽 
 | 元素级交互（点卡片聚焦、表格行高亮、折叠） | 属 S5 |
 | 触摸滑动、左 32% 点击回退 | 导出壳 JS 还没加（S1 只做 chrome 与键位） |
 
-## 文件
+## 文件一览
 
 | 文件 | 说明 |
 | --- | --- |
-| `extract_reference.py` | 参考 HTML → `reference.json`（结构/文本/两套主题变量） |
-| `reference.json` | 抽出来的 25 页结构元数据 |
-| `build_bench_deck.py` | `reference.json` → `bench.hppt.json`（我们的模型） |
-| `bench.hppt.json` | 25 页基准 deck（含 `type`/`name`/`chrome`/`theme.light`） |
-| `bench.export.html` | 我们的导出产物（对照用） |
-| `compare.py` | 探针 + 20 项对比 |
-| `report.md` | 最近一次对比报告（含原始观测表） |
+| `extract/extract_reference.py` | 参考 HTML → `build/reference.json`（结构/文本/两套主题变量） |
+| `build/reference.json` | 抽出来的 25 页结构元数据（中间产物，忽略） |
+| `decks/build_bench_deck.py` | `build/reference.json` → `build/bench.hppt.json`（S1 结构保真基准） |
+| `decks/build_reference_deck.py` | → `build/reference.hppt.json`（25 页逐页还原） |
+| `decks/build_steps_deck.py` | → `build/steps.hppt.json`（S2 步骤/过渡） |
+| `decks/build_s5_deck.py` | → `build/s5.hppt.json`（S5 交互） |
+| `decks/build_interact_deck.py` | → `feature/interaction/interact.hppt.json`（点击顺序 + hover，6 页） |
+| `checks/compare.py` | S1 探针 + 26 项对照 → `reports/report.md` |
+| `checks/compare_pages.py` | S7 逐页文本覆盖 + 像素差异 → `reports/report-pages.md` + `build/pages/` |
+| `feature/README.md` | feature 目录约定（功能样例 + 导出 HTML + 功能说明）与索引 |
+| `feature/interaction/` | interact 的功能样例 deck + 导出 HTML + 功能说明（**纳入 git**，run_all 重写） |
+| `checks/check_*.py` | 各专项自检（步骤/自动播放/主题/交互/点击顺序/留边/目录/chrome/goto/外观/编辑层） |
+| `app/check_flow.py` | GPUI 桌面「概要→工程→预览导出」驱动回归（**手动跑**，需 `--features driver`） |
+| `reports/report*.md` | 最近一次各检查报告（纳入 git） |
 
 ### 目录面板滚动 `check_outline.py`
 
 导出 HTML 的 `#outline`（左下角 ☰ 目录）在条目多于视口时的滚动行为，25 页与 60 页各一组、每组 8 条：
 
 ```bash
-python3 bench/check_outline.py     # → bench/report-outline.md（16/16）
+python3 bench/checks/check_outline.py     # → bench/reports/report-outline.md（16/16）
 ```
 
 校验：`#outline` 的 `overflow-y:auto`、`scrollHeight > clientHeight`、面板能滚到底且最后一项可见、
@@ -206,7 +264,7 @@ python3 bench/check_outline.py     # → bench/report-outline.md（16/16）
 | 标题渐变 | 尾段 40px 笔画平均色偏紫（B 明显高于 G）且接近参考 |
 
 ```bash
-python3 bench/check_chrome.py      # → bench/report-chrome.md（19/19）
+python3 bench/checks/check_chrome.py      # → bench/reports/report-chrome.md（19/19）
 ```
 
 ### 目录页 goto 跳转 `check_goto.py`
@@ -214,7 +272,7 @@ python3 bench/check_chrome.py      # → bench/report-chrome.md（19/19）
 第 3 页（目录）每个条目点下去，落点必须是**同名的 section 页**，计数器显示落点页码；顺带验证目录抽屉（O）点第 3 项落在第 3 页。
 
 ```bash
-python3 bench/check_goto.py     # → bench/report-goto.md（7/7）
+python3 bench/checks/check_goto.py     # → bench/reports/report-goto.md（7/7）
 ```
 
 它挡的是一个真实 bug：参考 HTML 的 `data-goto` 是 **0 基页下标**，我们模型里是 slide id（1 基 `s1`…`s25`），
@@ -222,10 +280,10 @@ python3 bench/check_goto.py     # → bench/report-goto.md（7/7）
 
 ### 外观方案 `check_scheme.py`
 
-`theme.schemes`（配色 P1 + 命名样式覆盖 P2）的行为检查，25 项：
+`theme.schemes`（配色 P1 + 命名样式覆盖 P2 + 亮色独立盘 + `design` 约束）的行为检查，43 项：
 
 ```bash
-python3 bench/check_scheme.py     # → bench/report-scheme.md（25/25）
+python3 bench/checks/check_scheme.py     # → bench/reports/report-scheme.md（25/25）
 ```
 
 - 方案清单 = `["dark","light","jbf-blue","jbf-dark"]`，载入 `data-theme = theme.mode`

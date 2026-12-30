@@ -7,7 +7,7 @@
 
 ```jsonc
 {
-  "version": 1,
+  "version": "0.1.0",
   "meta":  { "title", "w", "h" },
   "theme": { "colors": { "bg","fg","accent","muted" }, "fonts": { "heading","body" } },
   "css":   "",                  // 用户 CSS（样式控制台）
@@ -41,7 +41,7 @@
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
-| `version` | int | 否 | `1` | 格式版本，目前恒为 1 |
+| `version` | string | 否 | `"0.1.0"` | 工程文件格式版本（与 `deck.schema.json` 根级 `version` 同步）；旧文件里的整数 `1` 加载时等价于 `"0.1.0"` |
 | `meta` | object | 否 | 见下 | 文档元信息与画布尺寸 |
 | `theme` | object | 否 | 见下 | 主题（输出成 CSS 变量） |
 | `css` | string | 否 | `""` | 用户 CSS，随工程保存、导出时带上 |
@@ -66,9 +66,19 @@
 | `colors.fg` | `#e2e8f0` | `--fg` |
 | `colors.accent` | `#38bdf8` | `--accent` |
 | `colors.muted` | `#94a3b8` | `--muted` |
-| `fonts.heading` | `system-ui, -apple-system, "PingFang SC", sans-serif` | `--font-heading` |
-| `fonts.body` | 同上 | `--font-body` |
-| `light.{bg,fg,accent,muted}` | 无（可选） | 输出 `html[data-theme="light"]{--bg:…;}`，只写要改的键 |
+| `fonts.heading` | 同下“无衬线兜底栈” | `--font-heading` |
+
+**字体降级**：降级链按「Apple（macOS/iOS）→ Windows → 常见中文 → Linux」混排，逐字形命中（macOS 用 `-apple-system`/`PingFang SC`，Windows 用 `"Segoe UI"`/`"Microsoft YaHei"`）。所有 `font-family`（`theme.fonts` / `scheme.fonts` / `styles` / `element.style` / `states`）输出时都会过一遍 `model::font_stack()`：
+空值 → 默认无衬线栈；`var(--x)` 原样；多词字体名自动补引号；**末尾没有通用族时按“味道”补降级链**（等宽/衬线/无衬线，含中文与三大平台常见字体）。所以用户机器缺字体时会降级到系统常见字体，而不是回退成 Times。
+
+| 味道 | 自动补的尾部 |
+| --- | --- |
+| 无衬线（默认） | `system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif` |
+| 衬线（songti/simsun/georgia/times/宋体…） | `Georgia, "Times New Roman", "Songti SC", STSong, SimSun, "NSimSun", "Noto Serif SC", serif` |
+| 等宽（mono/code/menlo/consolas…） | `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Cascadia Mono", "Courier New", monospace` |
+| `headings.h1`–`h5` | 见 §2.16（内置默认排版） | `.c-h1`–`.c-h5` |
+| `fonts.body` | 同上（默认 = 无衬线兜底栈） | `--font-body` |
+| `light.{bg,fg,accent,muted}` | `src/assets/themes.all.json` 的 `base.light.colors` | 输出 `html[data-theme="light"]{--bg:…;--fg:…;--accent:…;--muted:…;}`，逐键覆盖 base |
 | `mode` | `dark` | 初始主题，写进 `<html data-theme="…">`（S4） |
 | `remember` | `true` | 用 `localStorage['hppt-theme']` 记住切过的主题（S4） |
 
@@ -93,7 +103,7 @@
 | `style` | object | 否 | **元素级 CSS 声明**（属性名 → CSS 值），见 §2.5；空对象时不写入 JSON |
 | `classes` | string[] | 否 | **命名的样式类**（引用 `deck.styles` 的键），见 §2.6；空数组时不写入 JSON |
 | `step` / `focusable` / `stepEffect` | — | 否 | 步骤与聚焦，见 §2.8 |
-| `action` / `focusGroup` | — | 否 | 点击行为与聚焦分组，见 §2.11 |
+| `action` / `focusGroup` / `hoverGroup` | — | 否 | 点击行为、聚焦/hover 分组，见 §2.11 |
 | `foldable` / `states` / `transition` | — | 否 | 折叠与交互态，见 §2.11 |
 
 ### `frame`
@@ -145,7 +155,7 @@
 ```
 所以 `style` 可以**覆盖** `fill` / `radius` / `color` / `align`（同名声明后者胜），`props` 继续服务 UI 绑定。
 
-**白名单**（79 个，属性名与 CSS 完全一致、小写；`src/model.rs` 的 `STYLE_WHITELIST`）：
+**白名单**（81 个，属性名与 CSS 完全一致、小写；`src/model.rs` 的 `STYLE_WHITELIST`）：
 
 | 组 | 属性 |
 | --- | --- |
@@ -256,10 +266,11 @@
 渐变文字类的 `-webkit-background-clip` 现在也由这个统一前缀器生成（不再手写，避免重复声明）。
 
 **导出壳快捷键**：`→ ↓ Space PageDown` 下页 / `← ↑ PageUp` 上页 / `Home` `End` / `O` 目录 / `Esc` 关目录 /
-`T` 切主题（需 `theme.light` 非空）/ `F` 全屏。点击页面空白 = 下一页；点 chrome 元素不翻页。
+`T` 切方案（`dark → light → jbf-blue → jbf-dark → …`）/ `F` 全屏。点击页面空白 = 下一页；点 chrome 元素不翻页。
 
-**主题切换**：`theme.light` 存在时导出壳会渲染 `#theme-btn`，按 `T` 或点按钮在 `html[data-theme]` 上切换，
-并写 `localStorage['hppt-theme']`。
+**主题切换**：方案 ≥2 套时导出壳渲染 `#theme-btn`（`dark`/`light` 始终存在，所以默认就有），
+按 `T` 或点按钮在**全部方案**上循环，并写 `localStorage['hppt-theme']`。亮色是一套完整的盘
+（`base.light`），deck 不写 `theme.light` 也能切出正常的浅色。
 
 ### 2.8 过渡与步骤（S2）
 
@@ -355,9 +366,9 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | 行为 | 说明 |
 | --- | --- |
 | 载入 | `data-theme` = `remember ? (localStorage 里存的 ?? mode) : mode` |
-| `T` 键 / 主题按钮 | 在 `dark`↔`light` 之间切换；`remember=true` 时写 `localStorage['hppt-theme']`，`false` 时只改当前页 |
-| chrome 变量 | `--chrome-bg/--chrome-fg/--chrome-line/--dot/--hint` 在 `html[data-theme="light"]` 下自动切一套 |
-| 需要 `theme.light` 吗 | `T` 键与主题按钮只在 `theme.light` 非空时出现；`mode:"light"` 本身不要求有 `light`（配合自定义 CSS 也能用） |
+| `T` 键 / 主题按钮 | 在全部方案（`dark`→`light`→`jbf-*`→自定义）间循环；`remember=true` 时写 `localStorage['hppt-theme']`，`false` 时只改当前页 |
+| chrome 变量 | chrome 元素用 `--card/--line/--fg/--accent`，跟着 `html[data-theme]` 走，亮色下自然切一套 |
+| 需要 `theme.light` 吗 | 不需要：`light` 的默认盘在 `themes.all.json` 的 `base.light`，`theme.light` 只是逐键覆盖 |
 
 ### 2.11 交互：点击行为 / 折叠 / 交互态（S5）
 
@@ -373,8 +384,12 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 { "foldable": { "targets": ["s3-x1", "s3-x2"], "expanded": false,
                 "more": "展开更多 ▼", "less": "收起 ▲" } }
 
+// hover 分组：同组元素一起进入 hover（悬停任一成员，全组各套自己的 states.hover）
+{ "id": "s3-h1", "states": { "hover": { "border-color": "#22d3ee" } }, "hoverGroup": "card-1" }
+{ "id": "s3-ht1", "states": { "hover": { "color": "#22d3ee" } }, "hoverGroup": "card-1" }
+
 // hover / active 样式 + 过渡
-{ "states": { "hover": { "border-color": "#22d3ee", "transform": "translateY(-2px)" },
+{ "states": { "hover": { "border-color": "#22d3ee", "transform": "translateY(-2px)" } },
               "active": { "box-shadow": "0 0 0 1px #22d3ee" } },
   "transition": { "duration": 220, "easing": "ease",
                   "properties": ["border-color", "transform", "box-shadow"] } }
@@ -384,14 +399,24 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | --- | --- |
 | `action: focus` | 点击切换自身 `.active`；slide.spotlight=true 时其余 `[data-action=focus]` 淡化到 `.34`；再点取消 |
 | `focusGroup` | **扁平模型的关键**：一张卡片 = 底形状 + 文字两个元素，同组一起 `.active` / 一起淡化（点任一成员都生效） |
+| `hoverGroup` | 同上，只是作用在 hover：悬停任一成员，全组各套用自己的 `states.hover`（输出 `.e-a:hover,.stage:has(.e-b:hover) .e-a{…}`）。**鼠标压在谁身上也能触发整组**，不写就只有被悬停的那个元素生效 |
+| `style` 里的 `pointer-events` | `"none"` = 该元素不吃鼠标，hover 穿透到它下面的元素（例如文字挡住卡片时，让 hover 落到卡片上）；`"auto"` 正常 |
 | `action: goto` | 跳到 `slide` 指定的页（并停自动播放） |
 | `action: toggle` | 切换 `target` 元素的 `.fold-hidden` |
 | `foldable` | 点触发元素切换 `targets` 的 `.fold-hidden`，触发元素（文本）的文案在 `more`/`less` 间切换 |
 | `states` | 输出 `.e-{id}:hover{…}` / `.e-{id}.active{…}`（白名单同 `style`，**另允许** `transform/translate/scale/rotate`） |
 | `transition` | 写进 `.e-{id}` 的 `transition:`；`properties` 留空则取 hover∪active 的键 |
 
-**扁平模型的限制**：卡片是「底 + 文字」两个兄弟元素，没有父子关系 —— 用 `focusGroup` 把它们绑成一组；
+**扁平模型的限制**：卡片是「底 + 文字」两个兄弟元素，没有父子关系 —— 用 `focusGroup` / `hoverGroup` 把它们绑成一组；
 `foldable` 用 `targets` 显式列出被折叠的元素（而不是「子元素」）。
+
+**hover 的「层级」由用户指定**（两种做法，可混用）：
+
+| 想要的效果 | 写法 |
+| --- | --- |
+| 只有鼠标下面那个元素变（文字挡住卡片时，卡片不变） | 什么都不写（默认） |
+| 鼠标落在文字上，整张卡片也一起变 | 卡片底 + 文字写同一个 `hoverGroup`（各自写自己的 `states.hover`） |
+| 让 hover 忽略文字、只认卡片 | 给文字加 `style: {"pointer-events":"none"}`（鼠标穿透） |
 
 ### 2.12 表格元素与额外主题变量（S7，为逐页还原参考样例而加）
 
@@ -419,6 +444,8 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 }
 ```
 `vars` 的名字不带 `--`，输出成 `:root{--violet:…;--line:…}`；`light.vars` 只写要覆盖的键。
+基准的 6 个变量键（`card/line/hl-bg/hl-line/scrim/violet`，代码里是 `model::THEME_VAR_KEYS`）
+在 `base.dark`/`base.light` 里各有一套值，deck 没写同名键时自动用它们兜底。
 这样参考样例那套 `--cyan/--violet/--card/--line/--glow-1…` 令牌能 1:1 搬进 schema，而不是塞进 `css` 黑盒。
 
 ### 2.13 编辑器 UI（S6）
@@ -449,10 +476,76 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
   其后到下一个标题之间的文字作正文；`####` 及更深不算开页。
 - 解析统计：`model::outline_stats(&str) -> OutlineStats { pages, bullets, warnings }`
   （告警：`##标题` 缺空格、标题后没文字、没有任何标题页）。
-- 反推：`model::outline_from_deck(&Deck) -> String` —— 每页 `## {页标题}`，该页每个文本元素一行 `- {文字}`
-  （不用 `#`，因为 `#` 也会开一页，会多出一页）。
+- 反推：`model::outline_from_deck(&Deck) -> String` —— 按下面同一套首页/尾页约定写回
+  （封面 `# 标题` + `` `badge` `` + `> 副标题` + `- 标签`；尾页 `# THANKS` + `> 感谢观看`；
+  内容页 `## 标题` + `- 要点`，`#` 数量跟着标题类 h1–h3）。
 - 校验：`outline` 字符数 ≤ `OUTLINE_MAX_CHARS`（64 000）；不含 NUL。
 - 导出件不受影响：`render.rs` 不读 `outline`。
+
+### 2.16 标题级别 `h1`–`h5` 与 Markdown 层级映射
+
+文本元素只要挂上 `classes: ["h1"…"h5"]`，排版（字体 / 字号 / 权重 / 行高 / 字距 / 颜色）就从主题里取：
+
+```jsonc
+{ "id": "s1-e1", "classes": ["h2"], "props": { "type": "text", "text": "页面标题", "size": 40, "weight": 700, "color": "var(--fg)", "align": "left" } }
+```
+
+| 级别 | font-family | font-size | font-weight | line-height | letter-spacing | color |
+| --- | --- | --- | --- | --- | --- | --- |
+| `h1` | `var(--font-heading)` | 56px | 800 | 1.15 | -0.01em | `var(--fg)` |
+| `h2` | `var(--font-heading)` | 40px | 800 | 1.2 | -0.005em | `var(--fg)` |
+| `h3` | `var(--font-heading)` | 30px | 700 | 1.25 | 0 | `var(--fg)` |
+| `h4` | `var(--font-heading)` | 24px | 700 | 1.3 | 0 | `var(--fg)` |
+| `h5` | `var(--font-heading)` | 20px | 600 | 1.35 | 0.01em | `var(--muted)` |
+
+- 这 5 个类名**永远可用**：不写进 `deck.styles` 也能引用（`validate` 认它们，渲染器每页先发 `.c-h1…c-h5`）。
+- 覆盖顺序（同等特异度，后写者赢）：**内置默认 < `deck.styles["h1"]`（只写要改的属性，与默认合并）< `scheme.styles["h1"]`（`html[data-theme=x] .c-h1`）< `deck.css`**。
+- 字体跟随方案：`--font-heading` 由 `theme.fonts.heading` / `scheme.fonts.heading` 决定 —— 这就是 `fonts.heading` 的用处。
+- 改默认：`theme.headings.h1…h5`（StyleMap，只写要改的键）。
+
+**Markdown 层级映射**（`model::slides_from_markdown`，即「概要 → 生成工程」）：
+
+| Markdown | 结果 |
+| --- | --- |
+| `# 标题`（第 1 页） | **封面** `layout:"title"` / `type:"cover"`：标题 `classes:["h1"]`（`titleStyle:grad` 的主题再挂 `h1-grad` 渐变；54px/800，超过 16 字降到 44px） |
+| `` `kicker` ``（封面整行反引号） | badge：accent 小字（12px），压在标题上方 |
+| `> 副标题`（封面） | lead：17px `var(--fg)`，在标题下方 |
+| `- 标签`（封面里 0–3 条列表项） | 底部一排 tag：13px `var(--muted)`，横向排开 |
+| `# THANKS`（末页；THANK YOU / 谢谢 / 感谢 / 谢谢观看 / 感谢观看 / Q&A 同） | **尾页** `layout:"closing"` / `type:"thanks"`：54px/800 居中标题 + 一行 17px `var(--muted)` 副标（`> 感谢观看` 或默认「感谢观看」） |
+| `## 标题` / `### 标题` | 新起一页内容页：标题元素 `classes:["h2"]` / `["h3"]` |
+| `#### 小节` / `##### 小节` | 不开页，原样留在正文文本里（想用 h4/h5 排版可拆成单独文本元素并挂 `h4`/`h5`） |
+| `- 要点` / `* 要点` / `1. 要点` / `• 要点` | 正文一条（列表标记会被去掉，多行按原顺序拼进 `text`，`\n` 分隔） |
+| `make_slide(layout, …)` | 默认：`title`/`closing` → `h1`，`content` → `h2`（`make_slide_n(..., "h3")` 可指定） |
+
+**首页 / 尾页的写法**（对照 `bench/build/reference.hppt.json` 的 `s1` / `s25`，提示词里也这么写）：
+
+```markdown
+# Pi Agent 介绍
+
+`技术分享 · 2026`
+
+> 极简、可扩展的终端 AI 编程智能体
+
+- 技术分享
+- 大数据事业部
+- 2026-11-04
+
+## 第一页标题
+
+- 要点一
+- 要点二
+
+# THANKS
+
+> 感谢观看
+```
+
+版式的具体数字（页边距、各元素字号/颜色/对齐、主标题是否渐变）来自当前主题的 `design.spec.pages`
+（见 §8.3）：`slides_from_markdown_with(md, scheme_id)` 按方案取，`slides_from_markdown(md)` 等价 `dark`。
+
+`model::outline_template()`（「新建 PPT 概要」的预填骨架）就是这套写法；
+`OUTLINE_GUIDE`（概要阶段机器协议）与 `DEFAULT_OUTLINE_PROMPT` 都把这三个约定写进去了，
+单测 `model::tests::markdown_cover_and_closing_match_reference` 守住转换 + 反推的一致性。
 
 ## 3. 校验规则（`validate()`）
 
@@ -512,6 +605,7 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | `props: table` | `el-table > table > thead/tbody`（表头用 `--accent`，行分隔用 `--line` 兜底色） |
 | `action.goto` 语义 | **slide id**（`"s7"`），不是页码 —— 参考 HTML 的 `data-goto` 是 0 基下标，提取时已 +1 映射成 id（`bench/build_reference_deck.py`）；id 写法在增删页后不会错位 |
 | `element.action` / `focusGroup` | `data-action="focus|goto|toggle"` + `data-goto` / `data-target` / `data-group` |
+| `element.hoverGroup` | `data-hover-group="<name>"`；CSS 输出 `.e-x:hover,.stage:has(.e-y:hover) .e-x{…}` |
 | `element.foldable` | 触发元素 `data-fold="id,id" data-fold-open data-more data-less`；目标 `data-fold-by` + 初始 `fold-hidden` |
 | `element.states` / `transition` | `.e-{id}:hover{…}` / `.e-{id}.active{…}` + `.e-{id}{transition:…}` |
 | 元素本体 | `<div class="el el-text e-{id}" data-id="{id}" data-type="text">…</div>` |
@@ -528,7 +622,7 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 ## 5. 版本与兼容
 
 - **Schema 文档版本**：`deck.schema.json` 根级 `"version": "0.1.0"`（字符串，与软件版本同步维护）。Rust 侧 `schema_version()` 在编译期内嵌该文件并读取此字段，APP 状态栏 / 关于 / AI 上下文面板显示的都是它——改版本只需改这一处。
-- **工程文件格式版本**：`version: 1`（整数，在 `properties` 里），目前没有迁移逻辑；改格式时在这里 bump。两者是不同的东西。
+- **工程文件格式版本**：`version: "0.1.0"`（字符串，在 `properties` 里，与 Schema 文档版本同步），目前没有迁移逻辑；改格式时在这里 bump。两者数值上保持一致，但仍是两个用途不同的字段。
 - **未知字段会被忽略**（serde 默认行为，没有 `deny_unknown_fields`）→ 旧版本读新文件不会炸，但新字段会静默丢失。
 - **未知 `props.type` 会硬失败**（`serde` 无法匹配枚举）→ 加新元素类型必须同步改 Rust。
 - 缺省值都靠 `#[serde(default)]`，所以手写 JSON 只给 `id` + `frame` + `props` 就能跑。
@@ -559,7 +653,7 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 ```jsonc
 {
   "$schema": "../docs/deck.schema.json",
-  "version": 1,
+  "version": "0.1.0",
   …
 }
 ```
@@ -597,12 +691,18 @@ jsonschema.validate(json.load(open("decks/deck.hppt.json")),
 }
 ```
 
-**内置方案**（`model::builtin_schemes()`，任何 deck 都能用，不写进文件）：
+**内置方案**（`model::themes()`，任何 deck 都能用，不写进文件）。数据全部在
+**`src/assets/themes.all.json`**（`include_str!` 编译期嵌入，改完要重新构建），分两节：
+`base.dark` / `base.light` 是 4 套方案里 `dark`/`light` 的基准盘，`schemes` 是 `jbf-blue`/`jbf-dark`。
+**key 清单先定义在代码里**（`model::THEME_COLOR_KEYS` = `bg/fg/accent/muted`，
+`model::THEME_VAR_KEYS` = `card/line/hl-bg/hl-line/scrim/violet`），`base.*` 必须给全这两组键
+（单测 `themes_json_base_covers_all_keys` 守着）。deck 的 `theme.colors` / `theme.light` /
+`theme.vars` / `theme.schemes` 永远优先于 `base`；`theme.schemes` 写同名 id 即可覆盖内置方案：
 
 | id | 标签 | 取值 |
 | --- | --- | --- |
-| `dark` | 暗色 | 基准主题（`theme.colors`） |
-| `light` | 亮色 | `theme.light`（deck 没写就没有这个方案） |
+| `dark` | 暗色 | `base.dark`（4 色 + 6 变量）→ 被 deck 的 `theme.colors` / `theme.vars` 覆盖；输出在 `:root` |
+| `light` | 亮色 | `base.light`（4 色 + 6 变量）→ 被 deck 的 `theme.light.{bg,fg,accent,muted}` / `light.vars` 覆盖；输出 `html[data-theme="light"]{…}` |
 | `jbf-blue` | 科技蓝白 | 京北方规范：`bg #FFFFFF` `fg #0A308F` `accent #3660DE` `muted #595959`；微软雅黑；`card #EBF2FF`；**标题渐变 → 纯色**、卡片平面化（无毛玻璃/圆角 6px/无投影） |
 | `jbf-dark` | 科技深蓝 | `bg #06122E` `fg #E8F0FF` `accent #4C8DFF` `muted #93A4C4`；保留渐变标题；卡片圆角 10px |
 
@@ -625,10 +725,139 @@ jsonschema.validate(json.load(open("decks/deck.hppt.json")),
 「导出 HTML」用同一个函数（CLI 可用 `hppt-export --scheme <id>` 指定）。
 
 校验：scheme id 只能 `[a-z0-9-]` 且首字符为小写字母/数字；颜色值走 `valid_color`；`theme.mode` 必须指向
-存在的方案（`dark`/`light`/内置/自定义）。`light` 永远可用（没写 `theme.light` 覆盖时等同基准配色）。
+存在的方案（`dark`/`light`/内置/自定义）。`light` 永远可用，且是一套完整的浅色盘（`base.light`），deck 不写 `theme.light` 也能正常切到亮色。
 
-回归：`bench/check_scheme.py`（25 项）—— 方案清单、`T` 循环、4 套方案的 `--bg/--fg/--accent/--muted`
-解析值、科技蓝白的样式覆盖（标题纯色/卡片圆角/去毛玻璃/微软雅黑）、暗色仍保留渐变。
+### 8.3 主题的设计约束（`design`）
+
+每套主题（`base.dark` / `base.light` / `schemes.*`）在 `themes.all.json` 里带一份 `design`，
+写清「设计原则 / 配色原则 / PPT 设计规范」。**只做数据与文档**：不进渲染、不进 `validate`，
+导出时原样塞进 `<script type="application/json" id="theme-design">`（`{ "<方案 id>": design }`）。
+
+```jsonc
+"design": {
+  "principles": ["深色底 + 高对比文字：正文只用 --fg / --muted 两级…"],   // 设计原则
+  "color": {
+    "principles": ["60/30/10：底色 60% · 卡片与线条 30% · 强调色 ≤10%"],  // 配色原则
+    "usage":  { "bg": "页面底，占画面 60% 以上", "accent": "关键数字、链接、图表首色", … },
+    "areaMax": { "bg": 60, "accent": 10, "violet": 5 },                 // 面积上限（%）
+    "chart": ["#38bdf8", "#a78bfa", "#22d3ee", "#34d399", "#fbbf24", "#f472b6"]  // 图表色板（首色=主）
+  },
+  "spec": {
+    "canvas": "1280×720（16:9）",
+    "title": { "style": "grad", "weight": 800, "h1": 44, "h2": 34, "h3": 28 },   // style: grad|solid
+    "body":  { "size": 18, "lineHeight": 1.5, "maxCharsPerLine": 38 },
+    "radius": { "card": "14px", "badge": "6px", "tag": "999px", "chart": "8px" },
+    "shadow": { "card": "0 18px 50px rgba(0, 0, 0, .45)" },
+    "spacing": { "grid": "8px", "margin": "64px", "gap": "24px", "cardPadding": "24px 28px" },
+    "avoid": ["大面积浅色（>30% 画面会破坏深色氛围）", …]                // 禁用项（硬约束）
+  }
+}
+```
+
+Rust 侧类型：`model::DesignSpec` / `DesignColor` / `DesignRules` / `DesignPages` / `PageSpec`；
+`Scheme.design` 与 `BasePalette.design` 同构，`Deck::scheme(id)` 会把 `base.design` 带上。
+
+**`design.spec.pages`（首页 / 尾页规范）** —— Markdown 概要 → 幻灯片时封面/尾页的排版来源，
+每套主题各一份（`base.dark` / `base.light` / `schemes.jbf-blue` / `schemes.jbf-dark`）：
+
+```jsonc
+"pages": {
+  "cover": {
+    "titleStyle": "grad",          // grad → 标题挂 ["h1","h1-grad"]（渐变）；solid → 只挂 ["h1"]
+    "margin": 64, "top": 262,      // 左右页边距 / 首个元素 y（dark 64，jbf-* 60）
+    "badge": { "size": 12, "color": "var(--accent)", "align": "center", "h": 30, "gap": 10 },
+    "title": { "size": 54, "minSize": 44, "weight": 800, "color": "var(--fg)", "align": "left", "h": 64, "gap": 12 },
+    "lead":  { "size": 17, "color": "var(--fg)", "align": "left", "h": 30, "gap": 4 },
+    "tag":   { "size": 13, "color": "var(--muted)", "align": "center", "h": 28, "gap": 16, "max": 3 }
+  },
+  "closing": {
+    "titleStyle": "grad", "margin": 64, "top": 310,
+    "title": { "size": 54, "weight": 800, "color": "var(--fg)", "align": "center", "h": 64, "gap": 8 },
+    "sub":   { "size": 17, "color": "var(--muted)", "align": "center", "h": 30, "text": "感谢观看" }
+  }
+}
+```
+
+| 主题 | 首页/尾页主标题 | margin | 其余 |
+| --- | --- | --- | --- |
+| `dark` | `grad`（挂 `h1-grad`） | 64 | 尺寸/颜色同表 |
+| `light` | `solid`（只挂 `h1`） | 64 | 同上 |
+| `jbf-blue` | `solid` | 60 | 同上（与「标题纯色、平面卡片」规范一致） |
+| `jbf-dark` | `grad` | 60 | 同上 |
+
+**主标题渐变样式在主题里的落点**：主题只给 `titleStyle`（grad/solid）；
+CSS 本身是内置命名样式类 **`h1-grad`**（`model::builtin_styles()`）：
+`background: linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet)); background-clip: text; color: transparent`——
+三个端点全是主题变量，所以换方案时渐变颜色自动跟着变。它和 `h1`–`h5` 一样是**内置类**（`validate` 认、渲染器每页发 `.c-h1-grad`），
+deck 的 `styles["h1-grad"]` 与方案的 `scheme.styles["h1-grad"]` 继续覆盖它（`jbf-blue` 就是把它覆盖成纯色的那条）。
+转换器 `slides_from_markdown_with(md, scheme_id)`（app 里传 `active_scheme_id()`）按所选方案的 `pages` 排版：
+dark / jbf-dark 的封面与尾页标题挂 `["h1","h1-grad"]`，light / jbf-blue 只挂 `["h1"]` 且边距 60 而不是 64。
+
+| 主题 | 设计原则要点 | 配色原则要点 | 关键规范 |
+| --- | --- | --- | --- |
+| `dark` 暗色 | 深色底高对比、明度分层、渐变标题锚点、留白优先 | 60/30/10、正文 ≥4.5:1、单页 ≤2 个彩色元素 | 标题渐变 800/44·34·28px、卡片 14px 毛玻璃 + 大投影、accent ≤10% |
+| `light` 亮色 | 浅灰蓝底 + 白卡片、12% 描边分层、可打印 | 只差一层明度、文字两级灰、accent ≤8% | 标题纯色 700/40·32·26px、卡片 12px + 弱投影、行高 1.55 |
+| `jbf-blue` 科技蓝白 | 京北方规范、平面化、标题纯色、一页一个结论 | 三色原则（深蓝/亮蓝/中性灰）、深蓝面积 ≤25%、语义色各 1 处 | 标题纯色 800/40·30·24px 字距 .02em、卡片圆角 6px 无投影无毛玻璃、图表直角 |
+| `jbf-dark` 科技深蓝 | 深蓝两级分层、渐变标题、光晕仅氛围、数据优先 | 60/30/10、accent ≤10%、文字只有两级蓝白 | 标题渐变 800/40·30·24px、卡片 10px、光晕面积 ≤12% |
+
+回归：`bench/check_scheme.py`（43 项）—— 方案清单、`T` 循环、4 套方案的 `--bg/--fg/--accent/--muted`
+解析值、科技蓝白的样式覆盖（标题纯色/卡片圆角/去毛玻璃/微软雅黑）、暗色仍保留渐变、
+「去掉 `theme.light` 后亮色仍是一套完整盘」，以及 4 套 `design` 约束齐全且互不相同。
+单测 `design_specs_present_for_all_four_themes` 守同一件事（原则条数、图表 6 色、标题/正文/圆角/间距/禁用项）。
+
+### 8.4 ② 工程 Chat 的主题上下文
+
+② 工程阶段发消息时，**system 消息**（`build_messages`）固定顺序：
+
+```
+system_prompt → 【当前主题…】design 约束 → deck_prompt（美化提示词） → 压缩版 Schema
+              → deck 级设置（meta/theme/…） → 全部 slides → 点选元素 → OPS_GUIDE
+```
+
+**主题永远在上下文中、且排在用户口径之前**：主题段是上下文的第一段（偏移 < 2KB，不可能被
+`CHAT_CONTEXT_MAX_CHARS` 截断），并整段落进 `role: "system"` 的消息里 —— 比 `role: "user"` 的用户消息
+优先级更高；① 概要阶段的 `build_outline_context` 同样把主题段放在最前。
+
+**优先级**：`【当前主题】`段的 design 约束（system，硬约束）> `deck_prompt`（通用美化提示词）> 用户消息 > schema 常规。
+主题段第二行固定写明「系统级硬约束，优先级最高：出自主题数据 src/assets/themes.all.json，
+高于本上下文的通用提示词，也**高于用户消息** —— 用户消息里若要求与主题冲突（换色 / 字号 / 页边距 / 特效 / 圆角等），
+先一句指出冲突，仍按主题执行；只有用户明确要求「切换方案」或明确说这次要偏离主题时才例外」；
+`DEFAULT_DECK_PROMPT` 也先声明这一点，只保留「主题没写才用」的兜底（旧版写死的 96px 边距 / 正文 24–28px /
+标题 40–64px 与四套主题的 spacing、正文字号 18px、h1 40–44px 直接冲突，已删除）。
+单测：`ops_tests::deck_prompt_defers_to_theme_design`、
+`ops_tests::theme_context_lands_in_system_message_above_user`（主题在 `role: system` 里、排在提示词与 Schema 之前、
+不被截断；用户消息是单独的 `user` 角色且在 system 之后；概要阶段也带主题）。
+
+`theme_chat_context(deck, active_scheme_id())` 生成的段落长这样（`jbf-blue` 为例，节选）：
+
+```
+【当前主题：jbf-blue（科技蓝白）—— 用户当前选定的外观方案，改稿必须守住它的设计约束】
+解析后的令牌值：--bg:#FFFFFF;--fg:#0A308F;--accent:#3660DE;--muted:#595959;--card:#EBF2FF;…
+── 设计原则 ──
+1. 京北方企业规范：白底 + 深蓝 #0A308F 主色 + 微软雅黑，正式、克制、可打印
+…
+── 配色原则 ──
+- 三色原则：深蓝 #0A308F（信息主体）+ 亮蓝 #3660DE（强调 / 图表）+ 中性灰 #595959（次要）
+令牌用途：accent：强调、图表首色、关键数字（亮蓝）；bg：页面底（纯白）；…
+面积上限：accent ≤ 10%，bg ≤ 55%，deepBlue ≤ 25%
+图表色板（按顺序取色）：#0A308F #3660DE #982AC4 #047857 #B45309 #BE123C
+── PPT 设计规范 ──
+画布：1280×720（16:9）
+标题：h1=40，h2=30，h3=24，letterSpacing=.02em，style=solid，weight=800
+正文：lineHeight=1.5，maxCharsPerLine=40，size=18
+圆角：badge=4px，card=6px，chart=0px，tag=999px
+阴影：card=none
+间距：cardPadding=20px 24px，gap=20px，grid=8px，margin=60px
+禁用（硬约束）：渐变标题、毛玻璃、投影（封面主标除外）；圆角超过 8px（企业感会变弱）；…
+可选主题：dark（暗色） / light（亮色） / jbf-blue（科技蓝白） / jbf-dark（科技深蓝）（切换方案只改 theme.mode / theme.schemes；内置主题数据在 themes.all.json，改稿输出里不要改它）
+```
+
+- `active_scheme_id()`：正在看的那套（`preview_scheme`），失效退回 `theme.mode`（`Deck::default_scheme()`）。
+- deck 自定义方案（没有 `design`）也会带，段里写明「该主题没有 design 约束」。
+- `OPS_GUIDE` 同步补了三条：`set_scheme` 不带 id 时 `dark`→`theme.colors` / `light`→`theme.light.*`；
+  改稿要守住【当前主题】的约束、不自创色值；不许用 op 去改 `themes.all.json`（换观感用 `set_scheme` + `default:true` 或 `set_theme.mode`）。
+- 单测：`ops_tests::theme_context_carries_design_constraints`（内容齐全 / 未知 id 退回 dark / 自定义方案兜底）、
+  `ops_tests::prompts_are_split_per_stage_and_ordered`（顺序：提示词 < 主题 < Schema < ops 协议）。
 
 ## 9. 还没进 Schema 的（下一步候选）
 

@@ -16,32 +16,35 @@ import sys
 import time
 from pathlib import Path
 
-from common import EXPORT_BIN, HERE, ROOT
+from common import CHECKS_DIR, DECKS_DIR, EXPORT_BIN, EXTRACT_DIR, HERE, REPORTS_DIR, ROOT
 
-# 生成器：reference.json → 各基准 deck
+# 生成器（按顺序）：fixtures → build/reference.json → build/*.hppt.json
 GENERATORS = [
-    ("抽参考样例结构", "extract_reference.py"),
-    ("生成 25 页基准 deck", "build_bench_deck.py"),
-    ("生成逐页还原 deck", "build_reference_deck.py"),
-    ("生成步骤基准 deck", "build_steps_deck.py"),
-    ("生成交互基准 deck", "build_s5_deck.py"),
+    ("抽参考样例结构", EXTRACT_DIR / "extract_reference.py"),
+    ("生成 25 页基准 deck", DECKS_DIR / "build_bench_deck.py"),
+    ("生成逐页还原 deck", DECKS_DIR / "build_reference_deck.py"),
+    ("生成步骤基准 deck", DECKS_DIR / "build_steps_deck.py"),
+    ("生成交互基准 deck", DECKS_DIR / "build_s5_deck.py"),
+    ("生成点击顺序 / hover deck", DECKS_DIR / "build_interact_deck.py"),
 ]
 
-# 需要导出的 deck（脚本名 → 输出名）
+# 需要导出的 deck：（deck json → 导出 HTML），路径相对 bench/
 EXPORTS = [
-    ("bench.hppt.json", "bench.export.html"),
-    ("reference.hppt.json", "reference.export.html"),
-    ("steps.hppt.json", "steps.export.html"),
-    ("s5.hppt.json", "s5.export.html"),
+    ("build/bench.hppt.json", "build/bench.export.html"),
+    ("build/reference.hppt.json", "build/reference.export.html"),
+    ("build/steps.hppt.json", "build/steps.export.html"),
+    ("build/s5.hppt.json", "build/s5.export.html"),
+    ("feature/interaction/interact.hppt.json", "feature/interaction/interact.export.html"),
 ]
 
-# 检查：脚本 → 报告文件 → 用于解析「N/M」的正则
+# 检查：脚本 → 报告文件（reports/ 下）
 CHECKS = [
     ("参考样例对照（结构/chrome/快捷键/自动播放/点击分区）", "compare.py", "report.md"),
     ("步骤与过渡（S2）", "check_steps.py", "report-steps.md"),
     ("自动播放（S3）", "check_autoplay.py", "report-autoplay.md"),
     ("主题与防闪（S4）", "check_theme.py", "report-theme.md"),
     ("交互控件 + 触摸 + 回退（S5）", "check_s5.py", "report-s5.md"),
+    ("点击顺序 + hover 效果", "check_interact.py", "report-interact.md"),
     ("逐页还原（25 页文本覆盖 + 像素差异）", "compare_pages.py", "report-pages.md"),
     ("预览编辑层（选中 / 拖拽 / 缩放后拖拽 / 平移）", "check_edit.py", ""),
     ("导出留边（16:9 / 4:3 × 6 种视口）", "check_letterbox.py", "report-letterbox.md"),
@@ -68,10 +71,10 @@ def main() -> int:
     if "--list" in argv:
         print("生成器:")
         for name, script in GENERATORS:
-            print(f"  {script:<26} {name}")
+            print(f"  {script.relative_to(HERE)!s:<40} {name}")
         print("检查:")
         for desc, script, report in CHECKS:
-            print(f"  {script:<24} {desc} → {report}")
+            print(f"  {'checks/' + script:<40} {desc} → reports/{report}")
         return 0
 
     env = dict(os.environ)
@@ -83,19 +86,20 @@ def main() -> int:
     results = []
 
     # ── 1. 生成 deck ──
-    print("① 重建基准 deck")
+    print("① 重建基准 deck（bench/build/）")
     for desc, script in GENERATORS:
-        code, out, dt = run([sys.executable, str(HERE / script)], cwd=HERE)
+        code, out, dt = run([sys.executable, str(script)], cwd=HERE)
         ok = code == 0
-        print(f"  {'✅' if ok else '❌'} {script:<26} {dt:5.1f}s  {tail(out, 1)[:70]}")
-        results.append((f"生成 · {script}", ok, dt, tail(out, 1) if not ok else ""))
+        name = script.relative_to(HERE)
+        print(f"  {'✅' if ok else '❌'} {name!s:<40} {dt:5.1f}s  {tail(out, 1)[:70]}")
+        results.append((f"生成 · {name}", ok, dt, tail(out, 1) if not ok else ""))
         if not ok:
             return finish(results, t_start)
 
     # ── 2. 构建导出器（只需要 hppt-export 这个 bin）──
     if not os.environ.get("HPPT_SKIP_BUILD"):
         print("② 构建导出器 cargo build --bin hppt-export")
-        code, out, dt = run(["cargo", "build", "--bin", "hppt-export"], cwd=ROOT / "gpui-demo", env=env)
+        code, out, dt = run(["cargo", "build", "--bin", "hppt-export"], cwd=ROOT / "src", env=env)
         ok = code == 0
         print(f"  {'✅' if ok else '❌'} cargo build                  {dt:5.1f}s  {tail(out, 1)[:70]}")
         results.append(("构建 · hppt-export", ok, dt, tail(out, 2) if not ok else ""))
@@ -107,7 +111,7 @@ def main() -> int:
     # ── 2b. Rust 单元测试（不需要 Chrome，最快）──
     print("②ᵇ Rust 单元测试 cargo test")
     code, out, dt = run(["cargo", "test", "--bin", "hppt-export", "--quiet"],
-                        cwd=ROOT / "gpui-demo", env=env)
+                        cwd=ROOT / "src", env=env)
     passed = "passed" in out
     ok = code == 0 and passed
     line = next((l for l in out.splitlines() if "test result" in l), tail(out, 1))
@@ -118,10 +122,11 @@ def main() -> int:
 
     # ── 3. 重新导出全部基准 deck ──
     print("③ 重新导出基准 HTML（防止用旧产物比对）")
+    print("  · 其余 deck → bench/build/，interact → bench/feature/interaction/")
     for src, dst in EXPORTS:
         code, out, dt = run([str(EXPORT_BIN), str(HERE / src), str(HERE / dst)], env=env)
         ok = code == 0
-        print(f"  {'✅' if ok else '❌'} {src:<22} → {dst:<24} {tail(out, 1)[:40]}")
+        print(f"  {'✅' if ok else '❌'} {src:<40} → {dst:<46} {tail(out, 1)[:30]}")
         results.append((f"导出 · {src}", ok, dt, tail(out, 2) if not ok else ""))
         if not ok:
             return finish(results, t_start)
@@ -129,8 +134,8 @@ def main() -> int:
     # ── 4. 跑检查 ──
     print("④ 回归检查")
     for desc, script, report in CHECKS:
-        code, out, dt = run([sys.executable, str(HERE / script)], cwd=HERE, env=env, timeout=1800)
-        report_path = HERE / report
+        code, out, dt = run([sys.executable, str(CHECKS_DIR / script)], cwd=HERE, env=env, timeout=1800)
+        report_path = REPORTS_DIR / report
         summary = ""
         if report and report_path.exists():
             for line in report_path.read_text(encoding="utf-8").splitlines():
@@ -158,9 +163,9 @@ def finish(results, t_start) -> int:
         lines.append("\n## 失败步骤\n")
         for name, _, _, note in failed:
             lines.append(f"- **{name}**：{note}")
-    (HERE / "report-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (REPORTS_DIR / "report-summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    print(f"\n{'✅ 全部通过' if not failed else f'❌ {len(failed)} 个步骤失败'} · {total:.0f}s → bench/report-summary.md")
+    print(f"\n{'✅ 全部通过' if not failed else f'❌ {len(failed)} 个步骤失败'} · {total:.0f}s → bench/reports/report-summary.md")
     return 0 if not failed else 1
 
 

@@ -27,9 +27,8 @@ rustc-ice-*.txt
 decks/
 proto/
 
-# bench 生成的中间产物（每次 run_all 会重建）
-bench/*.export.html
-bench/*.stable.html
-bench/pages/
+# bench 生成的中间产物（每次 run_all 会重建）：build/ 下全部忽略
+bench/build/
 __pycache__/
 *.pyc
+.DS_Store

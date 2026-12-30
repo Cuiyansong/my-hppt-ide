@@ -1,0 +1,705 @@
+{
+  "_comment": [
+    "主题方案唯一真源（编译期嵌入：src/src/model.rs 的 themes() 用 include_str! 读这份文件，改完要重新构建）。",
+    "key 清单定义在代码里：THEME_COLOR_KEYS = bg/fg/accent/muted，THEME_VAR_KEYS = card/line/hl-bg/hl-line/scrim/violet。",
+    "base.dark / base.light 必须给全这两组 key（dark 是 `:root` 的默认盘，light 是 html[data-theme=\"light\"] 的默认盘）。",
+    "schemes 是额外方案（键名 = 方案 id），只写要覆盖的键；deck 的 theme.schemes 写同名 id 可覆盖内置方案。",
+    "deck 里的 theme.colors / theme.light / theme.vars 永远优先于这里的 base 值。",
+    "design.spec.pages = 首页（封面）/ 尾页规范：titleStyle(grad|solid) 决定主标题是否挂内置渐变类 h1-grad；margin/top/各元素 size·weight·color·align·h·gap 是 Markdown 概要 → 幻灯片时首页/尾页的排版来源。"
+  ],
+  "version": 2,
+  "base": {
+    "dark": {
+      "label": "暗色",
+      "colors": {
+        "bg": "#0f172a",
+        "fg": "#e2e8f0",
+        "accent": "#38bdf8",
+        "muted": "#94a3b8"
+      },
+      "vars": {
+        "card": "rgba(15, 25, 48, .72)",
+        "line": "rgba(148, 163, 184, .16)",
+        "hl-bg": "rgba(34, 211, 238, .10)",
+        "hl-line": "rgba(34, 211, 238, .38)",
+        "scrim": "rgba(3, 6, 12, .82)",
+        "violet": "#a78bfa"
+      },
+      "design": {
+        "principles": [
+          "深色底 + 高对比文字：正文只用 --fg / --muted 两级，不用强调色排正文",
+          "层次靠明度而不是描边：bg → card → line 三级递进，卡片用毛玻璃 + 大投影浮起",
+          "强调色克制：--accent（青）只给关键数据与交互点，--violet 只进渐变与装饰",
+          "标题用渐变建立视觉锚点：一页只出现一次渐变文字，不再叠第二种渐变元素",
+          "留白优先：宁可减字数，也不缩小行距与页边距"
+        ],
+        "color": {
+          "principles": [
+            "60/30/10：底色 60% · 卡片与线条 30% · 强调色 ≤10%",
+            "对比度：正文 ≥ 4.5:1，大标题 ≥ 7:1（#e2e8f0 on #0f172a ≈ 12:1）",
+            "同一页最多 2 个彩色元素（1 个 accent + 1 个 violet），其余走中性灰",
+            "语义色不新造色：成功/警示从 accent 与 violet 的深浅派生"
+          ],
+          "usage": {
+            "bg": "页面底（:root --bg），占画面 60% 以上",
+            "fg": "标题与正文主色",
+            "accent": "关键数字、链接、按钮、图表首色",
+            "muted": "次要说明、页脚、坐标轴",
+            "card": "卡片 / 表格 / 代码块底（毛玻璃）",
+            "line": "分隔线、表格边框、卡片描边",
+            "hl-bg": "高亮块底色",
+            "hl-line": "高亮块描边",
+            "scrim": "目录 / 遮罩层",
+            "violet": "渐变标题终点、装饰光晕"
+          },
+          "areaMax": {
+            "bg": 60,
+            "accent": 10,
+            "violet": 5
+          },
+          "chart": [
+            "#38bdf8",
+            "#a78bfa",
+            "#22d3ee",
+            "#34d399",
+            "#fbbf24",
+            "#f472b6"
+          ]
+        },
+        "spec": {
+          "canvas": "1280×720（16:9）",
+          "title": {
+            "style": "grad",
+            "weight": 800,
+            "h1": 44,
+            "h2": 34,
+            "h3": 28
+          },
+          "body": {
+            "size": 18,
+            "lineHeight": 1.5,
+            "maxCharsPerLine": 38
+          },
+          "radius": {
+            "card": "14px",
+            "badge": "6px",
+            "tag": "999px",
+            "chart": "8px"
+          },
+          "shadow": {
+            "card": "0 18px 50px rgba(0, 0, 0, .45)",
+            "glow": "0 0 60px rgba(56, 189, 248, .18)"
+          },
+          "spacing": {
+            "grid": "8px",
+            "margin": "64px",
+            "gap": "24px",
+            "cardPadding": "24px 28px"
+          },
+          "avoid": [
+            "大面积浅色（>30% 画面会破坏深色氛围）",
+            "纯黑 #000 / 纯白 #fff（一律用 bg / fg）",
+            "把渐变铺在正文或表格上",
+            "同一页超过 3 种字号"
+          ],
+          "pages": {
+            "cover": {
+              "titleStyle": "grad",
+              "margin": 64,
+              "top": 262,
+              "badge": {
+                "size": 12,
+                "weight": 400,
+                "color": "var(--accent)",
+                "align": "center",
+                "h": 30,
+                "gap": 10
+              },
+              "title": {
+                "size": 54,
+                "minSize": 44,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 64,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 4
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 16,
+                "max": 3
+              }
+            },
+            "closing": {
+              "titleStyle": "grad",
+              "margin": 64,
+              "top": 310,
+              "title": {
+                "size": 54,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "center",
+                "h": 64,
+                "gap": 8
+              },
+              "sub": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 30,
+                "text": "感谢观看"
+              }
+            }
+          }
+        }
+      }
+    },
+    "light": {
+      "label": "亮色",
+      "colors": {
+        "bg": "#f5f8fd",
+        "fg": "#0f172a",
+        "accent": "#0e7490",
+        "muted": "#526078"
+      },
+      "vars": {
+        "card": "rgba(255, 255, 255, .88)",
+        "line": "rgba(15, 23, 42, .12)",
+        "hl-bg": "rgba(14, 116, 144, .08)",
+        "hl-line": "rgba(14, 116, 144, .35)",
+        "scrim": "rgba(226, 232, 240, .90)",
+        "violet": "#6d28d9"
+      },
+      "design": {
+        "principles": [
+          "浅灰蓝底 + 白卡片：靠 12% 描边分层，阴影只做弱提示",
+          "深青强调：--accent #0e7490 只给关键结论、图表首色与交互",
+          "适合打印与长文：正文 18px / 行高 1.55，一页文字不超过 6 行 × 38 字",
+          "标题走纯色 + 加重，不叠渐变或投影",
+          "白卡片是主体，纯白只出现在卡片内部"
+        ],
+        "color": {
+          "principles": [
+            "亮底亮面：bg #f5f8fd 与 card rgba(255,255,255,.88) 只差一层明度，避免强对比噪点",
+            "文字只有两级：正文 #0f172a / 次要 #526078，不再加第三级灰",
+            "强调色面积 ≤ 8%；一页最多 1 个 accent + 1 个 violet 装饰",
+            "对比度：正文 ≥ 7:1，图表色块对 bg ≥ 3:1"
+          ],
+          "usage": {
+            "bg": "页面底（浅灰蓝）",
+            "fg": "标题与正文",
+            "accent": "关键结论、图表首色",
+            "muted": "次要说明、坐标轴、页脚",
+            "card": "卡片 / 表格底（白）",
+            "line": "12% 描边与分隔线",
+            "hl-bg": "高亮块底色",
+            "hl-line": "高亮块描边",
+            "scrim": "遮罩 / 目录层",
+            "violet": "装饰与图表次色"
+          },
+          "areaMax": {
+            "bg": 65,
+            "accent": 8,
+            "violet": 4
+          },
+          "chart": [
+            "#0e7490",
+            "#6d28d9",
+            "#0891b2",
+            "#059669",
+            "#d97706",
+            "#db2777"
+          ]
+        },
+        "spec": {
+          "canvas": "1280×720（16:9）",
+          "title": {
+            "style": "solid",
+            "weight": 700,
+            "h1": 40,
+            "h2": 32,
+            "h3": 26
+          },
+          "body": {
+            "size": 18,
+            "lineHeight": 1.55,
+            "maxCharsPerLine": 38
+          },
+          "radius": {
+            "card": "12px",
+            "badge": "6px",
+            "tag": "999px",
+            "chart": "6px"
+          },
+          "shadow": {
+            "card": "0 8px 24px rgba(15, 23, 42, .08)"
+          },
+          "spacing": {
+            "grid": "8px",
+            "margin": "64px",
+            "gap": "24px",
+            "cardPadding": "22px 26px"
+          },
+          "avoid": [
+            "纯黑 #000 正文（用 #0f172a）",
+            "内容页用深底反白（只有封面 / 章节页可以）",
+            "投影模糊半径超过 24px",
+            "同一页超过 3 种字号"
+          ],
+          "pages": {
+            "cover": {
+              "titleStyle": "solid",
+              "margin": 64,
+              "top": 258,
+              "badge": {
+                "size": 12,
+                "weight": 400,
+                "color": "var(--accent)",
+                "align": "center",
+                "h": 30,
+                "gap": 10
+              },
+              "title": {
+                "size": 54,
+                "minSize": 44,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 64,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 4
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 16,
+                "max": 3
+              }
+            },
+            "closing": {
+              "titleStyle": "solid",
+              "margin": 64,
+              "top": 306,
+              "title": {
+                "size": 54,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "center",
+                "h": 64,
+                "gap": 8
+              },
+              "sub": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 30,
+                "text": "感谢观看"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "schemes": {
+    "jbf-blue": {
+      "label": "科技蓝白",
+      "colors": {
+        "bg": "#FFFFFF",
+        "fg": "#0A308F",
+        "accent": "#3660DE",
+        "muted": "#595959"
+      },
+      "fonts": {
+        "heading": "\"Microsoft YaHei\", \"Microsoft YaHei UI\", \"PingFang SC\", \"Hiragino Sans GB\", system-ui, sans-serif",
+        "body": "\"Microsoft YaHei\", \"Microsoft YaHei UI\", \"PingFang SC\", \"Hiragino Sans GB\", system-ui, sans-serif"
+      },
+      "vars": {
+        "amber": "#B45309",
+        "card": "#EBF2FF",
+        "card-solid": "#FFFFFF",
+        "glow-1": "rgba(54, 96, 222, .12)",
+        "glow-2": "rgba(152, 42, 196, .10)",
+        "hl-bg": "rgba(10, 48, 143, .08)",
+        "hl-line": "rgba(10, 48, 143, .35)",
+        "line": "rgba(10, 48, 143, .18)",
+        "mint": "#047857",
+        "rose": "#BE123C",
+        "scrim": "rgba(10, 48, 143, .86)",
+        "shadow": "0 10px 30px rgba(10, 48, 143, .12)",
+        "violet": "#982AC4"
+      },
+      "styles": {
+        "h1-grad": {
+          "background": "none",
+          "color": "var(--fg)",
+          "-webkit-text-fill-color": "currentColor",
+          "background-clip": "border-box",
+          "-webkit-background-clip": "border-box"
+        },
+        "card": {
+          "backdrop-filter": "none",
+          "-webkit-backdrop-filter": "none",
+          "border-radius": "6px",
+          "box-shadow": "none",
+          "background": "var(--card)"
+        },
+        "badge": {
+          "border-radius": "4px"
+        },
+        "tag": {
+          "border-radius": "999px"
+        },
+        "h2": {
+          "font-weight": "800",
+          "letter-spacing": ".02em"
+        }
+      },
+      "design": {
+        "principles": [
+          "京北方企业规范：白底 + 深蓝 #0A308F 主色 + 微软雅黑，正式、克制、可打印",
+          "平面化：卡片圆角 6px、无投影、无毛玻璃，只用 1px 描边分层",
+          "标题纯色（深蓝）不渐变；渐变只留给封面主标",
+          "一页一个结论：标题写成结论句，数据用浅蓝卡片承托",
+          "整套统一页边距与页脚位（logo 左下，页码右下）"
+        ],
+        "color": {
+          "principles": [
+            "三色原则：深蓝 #0A308F（信息主体）+ 亮蓝 #3660DE（强调 / 图表）+ 中性灰 #595959（次要）",
+            "深蓝填充面积 ≤ 25%：封面与章节页可满版，内容页只用于标题与描边",
+            "卡片统一浅蓝 #EBF2FF，不再叠第三种底色",
+            "语义色 amber #B45309 / mint #047857 / rose #BE123C 每页最多各 1 处",
+            "对比度：深蓝 on 白 ≈ 12:1，印刷与投影双场景都成立"
+          ],
+          "usage": {
+            "bg": "页面底（纯白）",
+            "fg": "标题与正文（深蓝）",
+            "accent": "强调、图表首色、关键数字（亮蓝）",
+            "muted": "次要说明、页脚、坐标轴（中性灰）",
+            "card": "卡片底（浅蓝 #EBF2FF）",
+            "card-solid": "需要纯白卡片时用",
+            "line": "18% 深蓝描边（唯一分隔手段）",
+            "hl-bg": "高亮块底色",
+            "hl-line": "高亮块描边",
+            "scrim": "遮罩 / 目录层（86% 深蓝）",
+            "violet": "图表第四色 / 少量点缀",
+            "shadow": "不使用（保留键位，避免被别的方案串味）"
+          },
+          "areaMax": {
+            "bg": 55,
+            "deepBlue": 25,
+            "accent": 10
+          },
+          "chart": [
+            "#0A308F",
+            "#3660DE",
+            "#982AC4",
+            "#047857",
+            "#B45309",
+            "#BE123C"
+          ]
+        },
+        "spec": {
+          "canvas": "1280×720（16:9）",
+          "title": {
+            "style": "solid",
+            "weight": 800,
+            "h1": 40,
+            "h2": 30,
+            "h3": 24,
+            "letterSpacing": ".02em"
+          },
+          "body": {
+            "size": 18,
+            "lineHeight": 1.5,
+            "maxCharsPerLine": 40
+          },
+          "radius": {
+            "card": "6px",
+            "badge": "4px",
+            "tag": "999px",
+            "chart": "0px"
+          },
+          "shadow": {
+            "card": "none"
+          },
+          "spacing": {
+            "grid": "8px",
+            "margin": "60px",
+            "gap": "20px",
+            "cardPadding": "20px 24px"
+          },
+          "avoid": [
+            "渐变标题、毛玻璃、投影（封面主标除外）",
+            "圆角超过 8px（企业感会变弱）",
+            "内容页深蓝满版",
+            "同一页出现 2 个以上语义色",
+            "正文用亮蓝 #3660DE（正文只用深蓝或中性灰）"
+          ],
+          "pages": {
+            "cover": {
+              "titleStyle": "solid",
+              "margin": 60,
+              "top": 262,
+              "badge": {
+                "size": 12,
+                "weight": 400,
+                "color": "var(--accent)",
+                "align": "center",
+                "h": 30,
+                "gap": 10
+              },
+              "title": {
+                "size": 54,
+                "minSize": 44,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 64,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 4
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 16,
+                "max": 3
+              }
+            },
+            "closing": {
+              "titleStyle": "solid",
+              "margin": 60,
+              "top": 310,
+              "title": {
+                "size": 54,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "center",
+                "h": 64,
+                "gap": 8
+              },
+              "sub": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 30,
+                "text": "感谢观看"
+              }
+            }
+          }
+        }
+      }
+    },
+    "jbf-dark": {
+      "label": "科技深蓝",
+      "colors": {
+        "bg": "#06122E",
+        "fg": "#E8F0FF",
+        "accent": "#4C8DFF",
+        "muted": "#93A4C4"
+      },
+      "fonts": {
+        "heading": "\"Microsoft YaHei\", \"Microsoft YaHei UI\", \"PingFang SC\", \"Hiragino Sans GB\", system-ui, sans-serif",
+        "body": "\"Microsoft YaHei\", \"Microsoft YaHei UI\", \"PingFang SC\", \"Hiragino Sans GB\", system-ui, sans-serif"
+      },
+      "vars": {
+        "card": "rgba(13, 32, 71, .78)",
+        "card-solid": "#0D2047",
+        "glow-1": "rgba(76, 141, 255, .18)",
+        "glow-2": "rgba(139, 92, 246, .14)",
+        "hl-bg": "rgba(76, 141, 255, .12)",
+        "hl-line": "rgba(76, 141, 255, .45)",
+        "line": "rgba(76, 141, 255, .22)",
+        "scrim": "rgba(3, 10, 26, .86)",
+        "shadow": "0 18px 50px rgba(0, 0, 0, .45)",
+        "violet": "#8B5CF6"
+      },
+      "styles": {
+        "card": {
+          "border-radius": "10px"
+        }
+      },
+      "design": {
+        "principles": [
+          "京北方规范的深色变体：深蓝底 #06122E + 蓝白文字，适合技术汇报与数据大屏",
+          "两级深蓝：bg #06122E 与卡片 #0D2047，靠明度分层，不用灰阶",
+          "标题保留渐变（fg → accent → violet）作视觉锚点",
+          "光晕只做氛围：单页光晕面积 ≤ 12%，且不落在文字后方",
+          "数据优先：数字用 accent，单位与说明降级到 muted"
+        ],
+        "color": {
+          "principles": [
+            "60/30/10：深蓝底 60% · 卡片与描边 30% · accent ≤ 10%",
+            "强调色 #4C8DFF 只给数据、结论与交互；装饰只用 violet #8B5CF6",
+            "文字只有两级：--fg #E8F0FF（主）/ --muted #93A4C4（次），不引入第三级灰",
+            "对比度：正文 ≥ 7:1（#E8F0FF on #06122E ≈ 13:1），图表色块 ≥ 3:1",
+            "语义色沿用蓝白规范（amber / mint / rose），每页最多各 1 处"
+          ],
+          "usage": {
+            "bg": "页面底（深蓝）",
+            "fg": "标题与正文（蓝白）",
+            "accent": "数据、结论、图表首色",
+            "muted": "次要说明、坐标轴、页脚",
+            "card": "卡片底（78% 深蓝 + 柔圆角）",
+            "card-solid": "需要不透明卡片时用",
+            "line": "22% 蓝色描边",
+            "hl-bg": "高亮块底色",
+            "hl-line": "高亮块描边",
+            "scrim": "遮罩 / 目录层",
+            "violet": "渐变标题终点、图表次色",
+            "glow-1": "背景光晕（蓝）",
+            "glow-2": "背景光晕（紫）",
+            "shadow": "卡片投影"
+          },
+          "areaMax": {
+            "bg": 60,
+            "accent": 10,
+            "glow": 12
+          },
+          "chart": [
+            "#4C8DFF",
+            "#8B5CF6",
+            "#22D3EE",
+            "#34D399",
+            "#FBBF24",
+            "#F472B6"
+          ]
+        },
+        "spec": {
+          "canvas": "1280×720（16:9）",
+          "title": {
+            "style": "grad",
+            "weight": 800,
+            "h1": 40,
+            "h2": 30,
+            "h3": 24
+          },
+          "body": {
+            "size": 18,
+            "lineHeight": 1.5,
+            "maxCharsPerLine": 40
+          },
+          "radius": {
+            "card": "10px",
+            "badge": "6px",
+            "tag": "999px",
+            "chart": "8px"
+          },
+          "shadow": {
+            "card": "0 18px 50px rgba(0, 0, 0, .45)"
+          },
+          "spacing": {
+            "grid": "8px",
+            "margin": "60px",
+            "gap": "20px",
+            "cardPadding": "22px 26px"
+          },
+          "avoid": [
+            "纯黑底（#000 会把深蓝层次吃掉）",
+            "光晕铺在文字下方导致可读性下降",
+            "正文用 accent 或 violet",
+            "卡片圆角超过 14px",
+            "同一页出现两种以上渐变元素（标题除外）"
+          ],
+          "pages": {
+            "cover": {
+              "titleStyle": "grad",
+              "margin": 60,
+              "top": 262,
+              "badge": {
+                "size": 12,
+                "weight": 400,
+                "color": "var(--accent)",
+                "align": "center",
+                "h": 30,
+                "gap": 10
+              },
+              "title": {
+                "size": 54,
+                "minSize": 44,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 64,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 4
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 16,
+                "max": 3
+              }
+            },
+            "closing": {
+              "titleStyle": "grad",
+              "margin": 60,
+              "top": 310,
+              "title": {
+                "size": 54,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "center",
+                "h": 64,
+                "gap": 8
+              },
+              "sub": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 30,
+                "text": "感谢观看"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
