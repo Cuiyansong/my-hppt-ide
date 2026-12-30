@@ -215,9 +215,15 @@ def main() -> int:
         check(f"{sid}: 规范齐（画布/标题/正文/圆角/间距/禁用项）",
               all([spec.get("canvas"), spec.get("title"), spec.get("body"),
                    spec.get("radius"), spec.get("spacing"), spec.get("avoid")]), True)
-    check("亮色规范=纯色标题、蓝白规范=无投影（各套约束确实不同）",
+    check("各套约束确实不同（只有 jbf-blue 是纯色标题；蓝白无投影）",
           [designs.get(s, {}).get("spec", {}).get("title", {}).get("style")
-           for s in ("dark", "light", "jbf-blue", "jbf-dark")], ["grad", "solid", "solid", "grad"])
+           for s in ("dark", "light", "jbf-blue", "jbf-dark")], ["grad", "grad", "solid", "grad"])
+    check("light 的首页/尾页主标题也是渐变",
+          [designs.get("light", {}).get("spec", {}).get("pages", {}).get(k, {}).get("titleStyle")
+           for k in ("cover", "closing")], ["grad", "grad"])
+    check("jbf-blue 的首页/尾页主标题仍是纯色",
+          [designs.get("jbf-blue", {}).get("spec", {}).get("pages", {}).get(k, {}).get("titleStyle")
+           for k in ("cover", "closing")], ["solid", "solid"])
 
     passed = sum(1 for _, ok in rows if ok)
     print(f"\n{passed}/{len(rows)} 通过 → bench/reports/report-scheme.md")

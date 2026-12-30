@@ -128,6 +128,201 @@ impl Default for AiConfig {
     }
 }
 
+/// 一条大模型配置档案（名字 + 配置本体）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AiProfile {
+    pub name: String,
+    #[serde(flatten)]
+    pub config: AiConfig,
+}
+
+/// `config.json` 的内容：**多个**大模型配置 + 指定其中一个生效。
+///
+/// 旧版文件是扁平的单个 `AiConfig`（没有 `profiles` 键）—— `load_store()` 会自动包成
+/// 名叫「默认」的一条，所以旧配置不用手工迁移。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AiStore {
+    pub profiles: Vec<AiProfile>,
+    /// 生效的配置名（找不到就退回第一条）
+    pub active: String,
+}
+
+impl Default for AiStore {
+    fn default() -> Self {
+        Self {
+            profiles: vec![AiProfile { name: DEFAULT_PROFILE_NAME.to_string(), config: AiConfig::default() }],
+            active: DEFAULT_PROFILE_NAME.to_string(),
+        }
+    }
+}
+
+pub const DEFAULT_PROFILE_NAME: &str = "默认";
+
+impl AiStore {
+    /// 生效配置的下标（名字对不上 / 列表空 → 0）
+    pub fn active_index(&self) -> usize {
+        self.profiles.iter().position(|p| p.name == self.active).unwrap_or(0)
+    }
+
+    /// 生效的配置（列表空时给一份默认值）—— 发送请求用的是这一份
+    pub fn active(&self) -> &AiConfig {
+        static FALLBACK: std::sync::OnceLock<AiConfig> = std::sync::OnceLock::new();
+        match self.profiles.get(self.active_index()) {
+            Some(p) => &p.config,
+            None => FALLBACK.get_or_init(AiConfig::default),
+        }
+    }
+
+    /// 生效配置的可写引用（列表空时先补一条默认的）
+    pub fn active_mut(&mut self) -> &mut AiConfig {
+        if self.profiles.is_empty() {
+            self.profiles.push(AiProfile {
+                name: DEFAULT_PROFILE_NAME.to_string(),
+                config: AiConfig::default(),
+            });
+            self.active = DEFAULT_PROFILE_NAME.to_string();
+        }
+        let i = self.active_index();
+        self.active = self.profiles[i].name.clone();
+        &mut self.profiles[i].config
+    }
+
+    /// 生效配置的名字
+    pub fn active_name(&self) -> String {
+        self.profiles
+            .get(self.active_index())
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| DEFAULT_PROFILE_NAME.to_string())
+    }
+
+    /// 切换生效配置；名字不存在返回 false
+    pub fn set_active(&mut self, name: &str) -> bool {
+        if self.profiles.iter().any(|p| p.name == name) {
+            self.active = name.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 不重名的配置名：`配置 2`、`配置 3` …
+    pub fn unique_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "配置" } else { base };
+        if !self.profiles.iter().any(|p| p.name == base) {
+            return base.to_string();
+        }
+        for n in 2..1000 {
+            let cand = format!("{base} {n}");
+            if !self.profiles.iter().any(|p| p.name == cand) {
+                return cand;
+            }
+        }
+        format!("{base} {}", self.profiles.len() + 1)
+    }
+
+    /// 新建配置（从 `from` 复制一份），并设为生效；返回新配置名
+    pub fn add_copy(&mut self, from: &AiConfig, name_hint: &str) -> String {
+        let name = self.unique_name(name_hint);
+        self.profiles.push(AiProfile { name: name.clone(), config: from.clone() });
+        self.active = name.clone();
+        name
+    }
+
+    /// 删除配置（至少保留一条；删掉的是生效那条 → 生效切到第一条）
+    pub fn remove(&mut self, name: &str) -> bool {
+        if self.profiles.len() <= 1 {
+            return false;
+        }
+        let Some(i) = self.profiles.iter().position(|p| p.name == name) else {
+            return false;
+        };
+        self.profiles.remove(i);
+        if self.active == name {
+            self.active = self.profiles[0].name.clone();
+        }
+        true
+    }
+
+    /// 把生效名修到合法值（列表空 → 补默认那条）
+    pub fn ensure(&mut self) {
+        if self.profiles.is_empty() {
+            *self = AiStore::default();
+            return;
+        }
+        if !self.profiles.iter().any(|p| p.name == self.active) {
+            self.active = self.profiles[0].name.clone();
+        }
+    }
+}
+
+/// 把任意 config.json 文本解成 `AiStore`：
+/// - 有 `profiles` → 新的多配置格式；
+/// - 否则当旧的扁平 `AiConfig`（包成「默认」一条，生效的也是它）；
+/// - 都解不出来 → 默认值。
+pub fn parse_store(raw: &str) -> AiStore {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+        if v.get("profiles").map(|p| p.is_array()).unwrap_or(false) {
+            if let Ok(mut s) = serde_json::from_str::<AiStore>(raw) {
+                s.ensure();
+                return s;
+            }
+        }
+    }
+    match serde_json::from_str::<AiConfig>(raw) {
+        Ok(cfg) => AiStore {
+            profiles: vec![AiProfile { name: DEFAULT_PROFILE_NAME.to_string(), config: cfg }],
+            active: DEFAULT_PROFILE_NAME.to_string(),
+        },
+        Err(_) => AiStore::default(),
+    }
+}
+
+/// 从指定文件读多档案配置（测试用；文件不存在 / 解析失败 → 默认值）
+pub fn load_store_from(path: &Path) -> AiStore {
+    match fs::read_to_string(path) {
+        Ok(raw) => parse_store(&raw),
+        Err(_) => AiStore::default(),
+    }
+}
+
+/// 把多档案配置写到指定文件（权限 600；测试用）
+pub fn save_store_to(s: &AiStore, path: &Path) -> Result<PathBuf, String> {
+    let json = serde_json::to_string_pretty(s).map_err(|e| format!("序列化失败：{e}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    fs::write(path, json + "\n").map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// 读配置（多档案版）：文件不存在 / 解析失败 → 默认值（不报错，界面能正常用）
+pub fn load_store() -> AiStore {
+    let path = config_path();
+    if path.exists() {
+        return load_store_from(&path);
+    }
+    if let Some(old) = legacy_config_path() {
+        if let Ok(raw) = fs::read_to_string(&old) {
+            let s = parse_store(&raw);
+            let _ = save_store(&s); // 迁移：写到工程目录
+            return s;
+        }
+    }
+    AiStore::default()
+}
+
+/// 写配置（多档案版）到工程目录；文件权限 600（里面有 API Key）
+pub fn save_store(s: &AiStore) -> Result<PathBuf, String> {
+    save_store_to(s, &config_path())
+}
+
 /// 把密钥打码：保留头尾各 4 位，中间一律 `*`；空 → 「未设置」。
 ///
 /// 界面**永远只显示这个串**，真 Key 不进任何输入框，所以复制不出来。
@@ -170,38 +365,110 @@ fn legacy_config_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-/// 读配置：文件不存在 / 解析失败 → 默认值（不报错，界面能正常用）
-///
-/// 工程目录里还没配置、但用户目录里有一份旧的（旧版本存的）→ 读旧的并**搬到工程目录**，
-/// 免得已有的 API Key / 提示词丢掉。
-pub fn load_config() -> AiConfig {
-    let path = config_path();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        return serde_json::from_str(&raw).unwrap_or_default();
-    }
-    if let Some(old) = legacy_config_path() {
-        if let Ok(raw) = fs::read_to_string(&old) {
-            if let Ok(cfg) = serde_json::from_str::<AiConfig>(&raw) {
-                let _ = save_config(&cfg); // 迁移：写到工程目录（失败也要紧，内存里已读到）
-                return cfg;
-            }
-        }
-    }
-    AiConfig::default()
-}
 
-/// 写配置到工程目录（目录自动建；文件权限 600：里面有 API Key）
-pub fn save_config(cfg: &AiConfig) -> Result<PathBuf, String> {
-    let path = config_path();
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化失败：{e}"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn tmp_cfg() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hppt-cfg-{}.json", std::process::id()));
+        p
     }
-    fs::write(&path, json + "\n").map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+    #[test]
+    fn store_has_profiles_and_switches_active() {
+        let mut s = AiStore::default();
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.active_name(), "默认");
+        assert_eq!(s.active().model, AiConfig::default().model);
+
+        // 改生效配置 → 只有它变
+        s.active_mut().model = "m-1".into();
+        s.active_mut().api_key = "k-1".into();
+
+        // 新建（复制当前）→ 自动生效，名字不重
+        let cur = s.active().clone();
+        let n2 = s.add_copy(&cur, "配置");
+        assert_eq!(n2, "配置");
+        assert_eq!(s.active_name(), "配置");
+        s.active_mut().model = "m-2".into();
+        assert_eq!(s.profiles.len(), 2);
+        assert_eq!(s.profiles[0].config.model, "m-1", "第一条没被动过");
+        assert_eq!(s.active().model, "m-2");
+
+        // 再建一条 → 自动编号
+        let cur = s.active().clone();
+        assert_eq!(s.add_copy(&cur, "配置"), "配置 2");
+        assert_eq!(s.unique_name("配置"), "配置 3");
+
+        // 切回第一条
+        assert!(s.set_active("默认"));
+        assert_eq!(s.active().model, "m-1");
+        assert!(!s.set_active("不存在"), "名字不存在 → false");
+        assert_eq!(s.active_name(), "默认");
+
+        // 删除：生效那条被删 → 生效切到第一条；只剩一条时删不掉
+        s.set_active("配置 2");
+        assert!(s.remove("配置 2"));
+        assert_eq!(s.active_name(), "默认");
+        assert!(s.remove("配置"));
+        assert!(!s.remove("默认"), "至少要留一条");
+        assert_eq!(s.profiles.len(), 1);
     }
-    Ok(path)
+
+    #[test]
+    fn store_parses_legacy_flat_config() {
+        // 旧版 config.json（扁平单个 AiConfig）→ 包成「默认」一条
+        let old = r#"{"base_url":"http://x/v1","api_key":"k","model":"m","system_prompt":"s"}"#;
+        let s = parse_store(old);
+        assert_eq!(s.profiles.len(), 1);
+        assert_eq!(s.profiles[0].name, "默认");
+        assert_eq!(s.active_name(), "默认");
+        assert_eq!(s.active().base_url, "http://x/v1");
+        assert_eq!(s.active().model, "m");
+        assert_eq!(s.active().outline_prompt, DEFAULT_OUTLINE_PROMPT, "缺的字段落到默认");
+        // 新格式读回来一致
+        let mut s2 = s.clone();
+        s2.add_copy(&s.active().clone(), "备用");
+        let json = serde_json::to_string(&s2).unwrap();
+        let back = parse_store(&json);
+        assert_eq!(back.profiles.len(), 2);
+        assert_eq!(back.active_name(), "备用");
+        assert_eq!(back.profiles[0].name, "默认");
+        // active 指向不存在的名字 → ensure 修到第一条
+        let broken = r#"{"profiles":[{"name":"A","model":"a"}],"active":"没有这个"}"#;
+        let s3 = parse_store(broken);
+        assert_eq!(s3.active_name(), "A");
+        // 垃圾内容 → 默认值，不 panic
+        let s4 = parse_store("不是 JSON");
+        assert_eq!(s4.profiles.len(), 1);
+        assert_eq!(s4.active_name(), "默认");
+        // 空的 profiles → ensure 补默认那条
+        let s5 = parse_store(r#"{"profiles":[],"active":""}"#);
+        assert_eq!(s5.profiles.len(), 1);
+        assert_eq!(s5.active_name(), "默认");
+    }
+
+    #[test]
+    fn store_saves_and_loads_via_config_path() {
+        let path = tmp_cfg();
+        let mut s = AiStore::default();
+        s.active_mut().api_key = "sk-test".into();
+        let n = s.add_copy(&s.active().clone(), "备用");
+        s.active_mut().model = "m-备用".into();
+        save_store_to(&s, &path).expect("save");
+        let back = load_store_from(&path);
+        assert_eq!(back.profiles.len(), 2);
+        assert_eq!(back.active_name(), n);
+        assert_eq!(back.active().model, "m-备用");
+        assert_eq!(back.profiles[0].config.api_key, "sk-test", "API Key 留在各档案里");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "含 API Key，权限应是 600");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

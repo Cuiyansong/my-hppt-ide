@@ -92,9 +92,26 @@ enum PathDialogMode {
     SaveAs,
 }
 
+/// 「大模型配置」弹窗里的档案操作
+#[derive(Debug, Clone)]
+enum AiProfileAction {
+    Switch(String),
+    New,
+    Delete,
+}
+
+/// API Key 输入框的占位文案（真 Key 永不回显，只给打码串）
+fn key_placeholder(api_key: &str) -> String {
+    if api_key.trim().is_empty() {
+        "粘贴 API Key（保存后不回显、也无法复制出来）".to_string()
+    } else {
+        format!("已保存 {} · 留空保持不变，粘贴新 Key 即覆盖", store::mask_secret(api_key))
+    }
+}
+
 // 旧右侧面板（文档/元素/放映 tab）的字段与方法保留在仓库里，但已不从 UI 调用了
 #[allow(dead_code)]
-pub struct App {
+struct App {
     /// 当前工程文件路径（启动参数 / 文件选择器决定；保存与导出都跟着它）
     deck_path: PathBuf,
     deck: Deck,
@@ -140,8 +157,8 @@ pub struct App {
     dialog_open: bool,
     /// 右侧面板当前标签：0=文档 1=元素 2=放映（旧面板；UI 已换成 AI Chat）
     right_tab: u8,
-    /// 大模型配置（工程目录下的 `.hppt-ide/config.json`，见 `store::config_path`）
-    ai_config: store::AiConfig,
+    /// 大模型配置档案（**多个**配置 + 指定其中一个生效；工程目录下的 `.hppt-ide/config.json`）
+    ai_store: store::AiStore,
     /// AI Chat 消息列表
     chat_msgs: Vec<ChatMsg>,
     /// 大模型配置弹窗：接口地址 / API Key / 模型
@@ -327,7 +344,8 @@ impl App {
         let el_w_input = cx.new(|cx| InputState::new(window, cx).placeholder("W"));
         let el_h_input = cx.new(|cx| InputState::new(window, cx).placeholder("H"));
 
-        let ai_config = store::load_config();
+        let ai_store = store::load_store();
+        let ai_config = ai_store.active().clone();
         let cfg_base_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("接口地址，如 http://coder.devops.northking.net/v1")
@@ -580,7 +598,7 @@ impl App {
                 menu_open: false,
                 dialog_open: false,
                 right_tab: 0,
-                ai_config,
+                ai_store,
                 chat_msgs: Vec::new(),
                 chat_input,
                 outline_input,
@@ -3189,18 +3207,64 @@ impl App {
 
     /// 顶部「配置 → 大模型配置…」弹窗：接口地址 / API Key / 模型 / 系统提示词
     /// 「配置 → 大模型配置…」：接口地址 / API Key / 模型（提示词在「提示词配置…」里）
+    /// 配置弹窗里的档案操作
+    fn ai_profile_apply(&mut self, action: AiProfileAction, window: &mut Window, cx: &mut Context<Self>) {
+        // 1) 先把输入框里正在编辑的值收进「当前生效档案」（切走也不会丢）
+        let (base_url, key, model) = (
+            self.cfg_base_input.read(cx).value().trim().to_string(),
+            self.cfg_key_input.read(cx).value().trim().to_string(),
+            self.cfg_model_input.read(cx).value().trim().to_string(),
+        );
+        {
+            let cfg = self.ai_store.active_mut();
+            cfg.base_url = base_url;
+            cfg.model = model;
+            if !key.is_empty() {
+                cfg.api_key = key;
+            }
+        }
+        match action {
+            AiProfileAction::Switch(name) => {
+                if self.ai_store.set_active(&name) {
+                    self.status = format!("当前生效配置：{name}").into();
+                }
+            }
+            AiProfileAction::New => {
+                let cur = self.ai_store.active().clone();
+                let n = self.ai_store.add_copy(&cur, "配置");
+                self.status = format!("已新建配置 {n} 并设为生效").into();
+            }
+            AiProfileAction::Delete => {
+                let name = self.ai_store.active_name();
+                self.status = if self.ai_store.remove(&name) {
+                    format!("已删除配置 {name}").into()
+                } else {
+                    "至少要留一条配置，删不掉".into()
+                };
+            }
+        }
+        let _ = store::save_store(&self.ai_store);
+        // 2) 把（新的）生效配置回填到输入框（API Key 仍然不回显）
+        let cfg = self.ai_store.active().clone();
+        self.cfg_base_input
+            .update(cx, |i, cx| i.set_value(cfg.base_url.clone(), window, cx));
+        self.cfg_model_input
+            .update(cx, |i, cx| i.set_value(cfg.model.clone(), window, cx));
+        let ph = key_placeholder(&cfg.api_key);
+        self.cfg_key_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.set_placeholder(ph, window, cx);
+        });
+        cx.notify();
+    }
+
     fn ai_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.ai_config.clone();
+        let cfg = self.ai_store.active().clone();
         self.cfg_base_input
             .update(cx, |i, cx| i.set_value(cfg.base_url.clone(), window, cx));
         // API Key **绝不**回填到输入框：界面只显示打码串，真 Key 复制不出来。
         // 输入框留空 = 保持现有 Key；输入新值 = 覆盖。
-        let key_mask = store::mask_secret(&cfg.api_key);
-        let key_placeholder = if cfg.api_key.trim().is_empty() {
-            "粘贴 API Key（保存后不回显、也无法复制出来）".to_string()
-        } else {
-            format!("已保存 {key_mask} · 留空保持不变，粘贴新 Key 即覆盖")
-        };
+        let key_placeholder = key_placeholder(&cfg.api_key);
         self.cfg_key_input.update(cx, |i, cx| {
             i.set_value("", window, cx);
             i.set_placeholder(key_placeholder.clone(), window, cx);
@@ -3214,8 +3278,11 @@ impl App {
         let base = self.cfg_base_input.clone();
         let key = self.cfg_key_input.clone();
         let model = self.cfg_model_input.clone();
+        let store_view = app_save.clone();
 
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _win, cx| {
+            // 每帧从 App 读当前档案表（切档案后 cx.notify 就会重建这几个按钮）
+            let store_now = store_view.read(cx).ai_store.clone();
             let (b, k, m) = (base.clone(), key.clone(), model.clone());
             let (b2, k2, m2) = (base.clone(), key.clone(), model.clone());
             let app_save = app_save.clone();
@@ -3229,6 +3296,90 @@ impl App {
                 })
                 .title("大模型配置")
                 .w(px(560.))
+                .child({
+                    // 配置档案：点一下切换生效的那条；可新建（复制当前）/ 删除
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new(format!(
+                                        "配置档案（当前生效：{}）",
+                                        store_now.active_name()
+                                    ))
+                                    .text_xs(),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("cfg-prof-new")
+                                        .ghost()
+                                        .small()
+                                        .label("＋ 新建（复制当前）")
+                                        .on_click({
+                                            let app = app_save.clone();
+                                            move |_, window, cx: &mut gpui_kit::App| {
+                                                let a = app.clone();
+                                                a.update(cx, |app: &mut App, cx| {
+                                                    app.ai_profile_apply(
+                                                        AiProfileAction::New,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("cfg-prof-del")
+                                        .ghost()
+                                        .small()
+                                        .label("删除当前")
+                                        .on_click({
+                                            let app = app_save.clone();
+                                            move |_, window, cx: &mut gpui_kit::App| {
+                                                let a = app.clone();
+                                                a.update(cx, |app: &mut App, cx| {
+                                                    app.ai_profile_apply(
+                                                        AiProfileAction::Delete,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(store_now.profiles.iter().enumerate().map(|(ix, p)| {
+                                    let name = p.name.clone();
+                                    let is_on = p.name == store_now.active;
+                                    let app = app_save.clone();
+                                    Button::new(SharedString::from(format!("cfg-prof-{ix}")))
+                                        .small()
+                                        .when(is_on, |b| b.primary())
+                                        .when(!is_on, |b| b.outline())
+                                        .label(name.clone())
+                                        .on_click(move |_, window, cx: &mut gpui_kit::App| {
+                                            let a = app.clone();
+                                            let n = name.clone();
+                                            a.update(cx, |app: &mut App, cx| {
+                                                app.ai_profile_apply(
+                                                    AiProfileAction::Switch(n.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        })
+                                })),
+                        )
+                })
                 .child(
                     v_flex()
                         .gap_2()
@@ -3296,14 +3447,16 @@ impl App {
                                     let a = app_save.clone();
                                     a.update(cx, |app, cx| {
                                         // 只改这三项，三段提示词原样保留
-                                        app.ai_config.base_url = base_url;
-                                        // 输入框留空 = 保持现有 Key（界面上的掩码串绝不写回）
-                                        if !typed_key.is_empty() {
-                                            app.ai_config.api_key = typed_key;
+                                        {
+                                            let cfg = app.ai_store.active_mut();
+                                            cfg.base_url = base_url;
+                                            // 输入框留空 = 保持现有 Key（界面上的掩码串绝不写回）
+                                            if !typed_key.is_empty() {
+                                                cfg.api_key = typed_key;
+                                            }
+                                            cfg.model = model;
                                         }
-                                        app.ai_config.model = model;
-                                        let cfg = app.ai_config.clone();
-                                        match store::save_config(&cfg) {
+                                        match store::save_store(&app.ai_store) {
                                             Ok(p) => {
                                                 app.status = format!("大模型配置已保存 → {}", p.display()).into()
                                             }
@@ -3320,7 +3473,7 @@ impl App {
 
     /// 「配置 → 提示词配置…」：系统 / 概要 / 工程三段提示词（各自可恢复默认）
     fn prompt_config_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cfg = self.ai_config.clone();
+        let cfg = self.ai_store.active().clone();
         self.cfg_sys_prompt_input
             .update(cx, |i, cx| i.set_value(cfg.system_prompt.clone(), window, cx));
         self.cfg_outline_prompt_input
@@ -3436,11 +3589,13 @@ impl App {
                                     let a = app_save.clone();
                                     a.update(cx, |app, cx| {
                                         // 只改三段提示词，接口地址 / API Key / 模型原样保留
-                                        app.ai_config.system_prompt = sys_t;
-                                        app.ai_config.outline_prompt = op_t;
-                                        app.ai_config.deck_prompt = dp_t;
-                                        let cfg = app.ai_config.clone();
-                                        match store::save_config(&cfg) {
+                                        {
+                                            let cfg = app.ai_store.active_mut();
+                                            cfg.system_prompt = sys_t;
+                                            cfg.outline_prompt = op_t;
+                                            cfg.deck_prompt = dp_t;
+                                        }
+                                        match store::save_store(&app.ai_store) {
                                             Ok(p) => {
                                                 app.status = format!("提示词已保存 → {}", p.display()).into()
                                             }
@@ -3497,7 +3652,7 @@ impl App {
         self.chat_reply_note = "".into();
         self.chat_scroll.scroll_to_bottom();
 
-        let cfg = self.ai_config.clone();
+        let cfg = self.ai_store.active().clone();
         if cfg.api_key.trim().is_empty() || cfg.model.trim().is_empty() {
             let msg = ChatMsg {
                 role: ChatRole::Assistant,
@@ -4456,8 +4611,8 @@ impl Render for App {
         // 弹窗里点了「清除已保存的 Key」：清掉并落盘
         if self.pending_clear_key {
             self.pending_clear_key = false;
-            self.ai_config.api_key.clear();
-            self.status = match store::save_config(&self.ai_config) {
+            self.ai_store.active_mut().api_key.clear();
+            self.status = match store::save_store(&self.ai_store) {
                 Ok(p) => format!("已清除 API Key → {}", p.display()).into(),
                 Err(e) => format!("清除失败：{e}").into(),
             };

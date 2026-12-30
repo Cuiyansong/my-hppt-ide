@@ -59,7 +59,7 @@ cargo run -- --help                      # 用法
 | --- | --- |
 | **文件** | 新建文稿 ⌘N · 新建 PPT 概要… ⌘⇧N · 打开… ⌘O · ─── · 保存 ⌘S · 另存为… ⇧⌘S · ─── · 新建页 ⌘M · 删除页 · ─── · 上一页 ⌥⌘← · 下一页 ⌥⌘→ · ─── · 导入 Markdown 大纲… · ─── · 导出 HTML… ⌘E |
 | **视图** | ① 概要 ⌘1 · ② 工程 ⌘2 · ③ 预览导出 ⌘3 · ─── · 预览放映（导出效果）⌘⇧P · ─── · 画布 16:9 / 4:3（仅 ② 可用）· ─── · 适应窗口 / 100% / 150%（仅 ②）· ─── · 外观方案（暗色/亮色/科技蓝白/科技深蓝） |
-| **配置** | 大模型配置…（接口地址 / **API Key 打码显示、不可复制** / 模型）· 提示词配置…（系统 / 概要 / 工程三段提示词）　—　都存 **工程目录**下的 `.hppt-ide/config.json`（`gpui-demo/.hppt-ide/config.json`） |
+| **配置** | 大模型配置…（**多套配置档案**：接口地址 / **API Key 打码显示、不可复制** / 模型，可新建/删除/指定生效）· 提示词配置…（系统 / 概要 / 工程三段提示词，改的是**当前生效**那份）　—　都存 **工程目录**下的 `.hppt-ide/config.json` |
 
 > **打开只接受 `*.hppt.json`**（导入只接受 `.md / .markdown / .txt`）。
 > gpui 的 `PathPromptOptions` 只有 `files/directories/multiple/prompt`，没有扩展名过滤字段，
@@ -517,7 +517,11 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
 - 发送：`App::send_chat()` 追加用户消息 → `cx.background_spawn` 里调 `call_model()`（**OpenAI 兼容 `/chat/completions`**，
   用系统 `curl`，不引额外依赖；带整段对话上下文 + `system_prompt`）→ 回复追加成 AI 消息；失败时把错误原文显示成一条 AI 消息。
   没配 API Key / 模型名时会提示去「配置 → 大模型配置…」填。
-- 配置：`store::AiConfig { base_url, api_key, model, system_prompt, outline_prompt, deck_prompt }`，读写工程目录下的 `.hppt-ide/config.json`
+- 配置：`store::AiStore { profiles: Vec<AiProfile { name, config: AiConfig }>, active }` —— **可以配多套，指定其中一个生效**；
+  每套 `AiConfig { base_url, api_key, model, system_prompt, outline_prompt, deck_prompt }`。存工程目录下的 `.hppt-ide/config.json`（chmod 600）。
+  旧格式（扁平单个 `AiConfig`）由 `parse_store()` 自动包成名叫「默认」的一条，不用手改文件；
+  `AiStore::add_copy()`（复制当前）/ `remove()`（至少留一条）/ `set_active()` / `unique_name()`（`配置 2`、`配置 3`…）；
+  `load_store_from(path)` / `save_store_to(&store, path)` 是给单测用的路径版 IO。
   （`store::load_config()` / `store::save_config()`，写盘后 chmod 600）；默认
   `base_url=http://coder.devops.northking.net/v1`、`model=deepseek-v4.1-flash-1017`、`api_key` 留空由用户自己填。
   接口地址若已经写成 `…/chat/completions` 就不会再重复拼。
@@ -538,6 +542,24 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
 
 实现：`send_chat` 拆成「读输入框 → 清空 → `send_chat_text`」，tag 的 `on_click` 先 `set_value` 再调 `send_chat`，
 发送逻辑只有一份；单测 `ops_tests::chat_suggestions_are_stage_specific` 守着两份常量。
+
+## 多套大模型配置（配置 → 大模型配置…）
+
+- 弹窗最上面是**配置档案**：一行按钮列出全部档案，**生效那条是高亮的**（`.primary()`），点别的就切过去；
+  右侧 `＋ 新建（复制当前）`、`删除当前`（至少留一条，删掉生效那条会自动切到第一条）。
+- 切换/新建/删除时**先把输入框里正在编辑的值收进原档案**（`ai_profile_apply()`），再回填新档案的值，
+  API Key 仍只显示打码占位、不回显；每次操作都立刻 `save_store()` 落盘。
+- 三个入口共用同一份「生效配置」：`send_chat` 用 `ai_store.active()` 发请求；`prompt_config_dialog` 改的也是生效那份；
+  `清除已保存的 Key` 清的是生效那份。
+- 落盘结构：
+  ```jsonc
+  { "active": "默认",
+    "profiles": [ { "name": "默认", "base_url": "…", "api_key": "…", "model": "…",
+                    "system_prompt": "…", "outline_prompt": "…", "deck_prompt": "…" },
+                  { "name": "备用", "…": "…" } ] }
+  ```
+- 单测：`store::store_tests::{store_has_profiles_and_switches_active, store_parses_legacy_flat_config, store_saves_and_loads_via_config_path}`
+  （切换/复制/删除/重名编号、旧扁平格式兼容、active 名字失效自动修正、落盘权限 600）。
 
 ## API Key 的显示与保护（配置 → 大模型配置…）
 

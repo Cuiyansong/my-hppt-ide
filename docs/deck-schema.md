@@ -719,6 +719,7 @@ jsonschema.validate(json.load(open("decks/deck.hppt.json")),
 | --- | --- | --- |
 | `dark` | 暗色 | `base.dark`（4 色 + 6 变量）→ 被 deck 的 `theme.colors` / `theme.vars` 覆盖；输出在 `:root` |
 | `light` | 亮色 | `base.light`（4 色 + 6 变量）→ 被 deck 的 `theme.light.{bg,fg,accent,muted}` / `light.vars` 覆盖；输出 `html[data-theme="light"]{…}` |
+| 标题样式 | —— | `dark` / `light` / `jbf-dark` = 文字渐变（`h1-grad`）；`jbf-blue` = 纯色 |
 | `jbf-blue` | 科技蓝白 | 京北方规范：`bg #FFFFFF` `fg #0A308F` `accent #3660DE` `muted #595959`；微软雅黑；`card #EBF2FF`；**标题渐变 → 纯色**、卡片平面化（无毛玻璃/圆角 6px/无投影） |
 | `jbf-dark` | 科技深蓝 | `bg #06122E` `fg #E8F0FF` `accent #4C8DFF` `muted #93A4C4`；保留渐变标题；卡片圆角 10px |
 
@@ -804,9 +805,13 @@ Rust 侧类型：`model::DesignSpec` / `DesignColor` / `DesignRules` / `DesignPa
 | 主题 | 首页/尾页主标题 | margin | 其余 |
 | --- | --- | --- | --- |
 | `dark` | `grad`（挂 `h1-grad`） | 64 | 尺寸/颜色同表 |
-| `light` | `solid`（只挂 `h1`） | 64 | 同上 |
-| `jbf-blue` | `solid` | 60 | 同上（与「标题纯色、平面卡片」规范一致） |
+| `light` | `grad`（挂 `h1-grad`） | 64 | 同上；内容页标题仍纯色 |
+| `jbf-blue` | `solid`（只挂 `h1`） | 60 | 同上（京北方「标题纯色、平面卡片」规范） |
 | `jbf-dark` | `grad` | 60 | 同上 |
+
+**只有 `jbf-blue` 是纯色主标题**：其余三套的封面/尾页标题都挂内置 `h1-grad`（文字渐变）。
+`light` 的主标题渐变端点是它自己的变量（`--fg #0f172a → --accent #0e7490 → --violet #6d28d9`），
+禁止项里也写了「渐变只给封面/尾页主标题，不铺到正文或内容页标题上」。
 
 **主标题渐变样式在主题里的落点**：主题只给 `titleStyle`（grad/solid）；
 CSS 本身是内置命名样式类 **`h1-grad`**（`model::builtin_styles()`）：

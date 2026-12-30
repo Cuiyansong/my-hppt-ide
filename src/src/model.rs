@@ -2968,9 +2968,12 @@ mod tests {
         // 独立 Slide：标题同样 h2（纯色）
         assert_eq!(slides[2].kind, "content");
         assert_eq!(slides[2].elements[0].classes, vec!["h2".to_string()]);
-        // 纯色标题的主题（jbf-blue / light）→ 封面只挂 h1，不加渐变类
+        // 纯色标题的主题（jbf-blue：京北方平面规范）→ 封面只挂 h1，不加渐变类
         let solid = slides_from_markdown_with(md, "jbf-blue");
         assert_eq!(solid[0].elements[0].classes, vec!["h1".to_string()]);
+        // light 现在也是渐变（titleStyle:grad）
+        let l = slides_from_markdown_with(md, "light");
+        assert_eq!(l[0].elements[0].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
         // 生成的工程能通过校验（h1–h5 不用先在 deck.styles 里定义）
         let mut deck = new_deck();
         deck.slides = slides;
@@ -3177,6 +3180,11 @@ mod tests {
         let dk2 = slides_from_markdown_with(md, "jbf-dark");
         assert_eq!(dk2[0].elements[1].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
         assert_eq!(dk2[0].elements[0].frame.x, 60.0);
+        // light：主标题也是渐变，边距 64
+        let lt = slides_from_markdown_with(md, "light");
+        assert_eq!(lt[0].elements[1].classes, vec!["h1".to_string(), "h1-grad".to_string()], "light 封面渐变");
+        assert_eq!(lt[3].elements[0].classes, vec!["h1".to_string(), "h1-grad".to_string()], "light 尾页渐变");
+        assert_eq!(lt[0].elements[0].frame.x, 64.0);
 
         // ⑤ 没写 `> 感谢观看` 时给默认副标；整份 deck 仍然通过校验
         let bare = slides_from_markdown("# A\n\n## 章节\n\n### 页\n\n- x\n\n# 谢谢\n");
@@ -3203,6 +3211,7 @@ mod tests {
         assert_eq!(again[0].text_nth(1), "Pi Agent 介绍");
         assert_eq!(again[3].text_nth(1), "感谢观看");
     }
+
 
 
     #[test]
@@ -3384,7 +3393,7 @@ mod tests {
                 d.scheme(id).unwrap().design.spec.title.get("style").and_then(|v| v.as_str()).unwrap_or("").to_string()
             })
             .collect();
-        assert_eq!(styles, vec!["grad", "solid", "solid", "grad"]);
+        assert_eq!(styles, vec!["grad", "grad", "solid", "grad"], "只有 jbf-blue（京北方平面规范）是纯色标题");
         assert!(d.scheme("jbf-blue").unwrap().design.spec.shadow.get("card").map(|s| s == "none").unwrap_or(false));
     }
 
