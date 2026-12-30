@@ -41,8 +41,10 @@ PROBE = r"""
       var read = function () {
         var cs = win.getComputedStyle(root);
         var stage = doc.querySelector('.stage') || doc.body;
-        // 渐变文字的画布在内层 span（`.c-h1-grad > .tx > span`）上，量它才准
+        // 渐变文字的画布在内层 span（`.c-h1-grad > .tx > span`）上，量它才准；
+        // 同时量「元素本身」——渐变不该铺在元素背景上
         var h1 = doc.querySelector('.c-h1-grad > .tx > span') || doc.querySelector('.c-h1-grad');
+        var h1el = doc.querySelector('.c-h1-grad') || doc.querySelector('.c-h1');
         var card = doc.querySelector('.c-card');
         var g = function (el, p) { return el ? win.getComputedStyle(el).getPropertyValue(p) : null; };
         return {
@@ -54,6 +56,10 @@ PROBE = r"""
           stageBg: g(stage, 'background-color'),
           h1color: g(h1, 'color'),
           h1bg: g(h1, 'background-image'),
+          h1elBg: g(h1el, 'background-image'),
+          h1elBgColor: g(h1el, 'background-color'),
+          h1clip: g(h1, '-webkit-background-clip') || g(h1, 'background-clip'),
+          h1colorFill: g(h1, '-webkit-text-fill-color'),
           cardRadius: card ? win.getComputedStyle(card).borderTopLeftRadius : null,
           cardBlur: g(card, 'backdrop-filter')
         };
@@ -168,6 +174,32 @@ def main() -> int:
           all(f"--{k}:" in block or f"--{k}:" in root_blocks
               for k in ("card", "line", "hl-bg", "hl-line", "scrim", "violet")), True)
     check("亮色的 --bg = base.light.bg", "--bg:#f5f8fd;" in block, True)
+
+    print("\n⑥ 主标题渐变：是「文字渐变」，不是「元素背景渐变」")
+    dk_grad = o["byScheme"].get("dark", {})
+    check("dark：渐变铺在内层 span 上", (dk_grad.get("h1bg") or "").startswith("linear-gradient"), True)
+    check("dark：span 用 background-clip:text", dk_grad.get("h1clip"), "text")
+    check("dark：span 文字填充透明（由渐变显色）", dk_grad.get("h1colorFill"), "rgba(0, 0, 0, 0)")
+    check("dark：元素本身没有背景图（不是元素背景渐变）", dk_grad.get("h1elBg"), "none")
+    check("dark：元素本身背景色透明", dk_grad.get("h1elBgColor"), "rgba(0, 0, 0, 0)")
+    jb_grad = o["byScheme"].get("jbf-blue", {})
+    check("jbf-blue：纯色标题，span 也没有渐变", jb_grad.get("h1bg"), "none")
+    check("jbf-blue：文字填充=纯色（非透明）", jb_grad.get("h1colorFill"), "rgb(10, 48, 143)")
+    # 渐变类来自「内置 h1-grad」（deck 没在 styles 里定义它）时，纯色方案也必须压得住渐变：
+    # 去掉 deck.styles["h1-grad"] 再导出一份，检查 jbf-blue 的 span 级覆盖规则还在
+    plain = build("harness-scheme-nograd.hppt.json")
+    d2 = json.loads(DECK.read_text(encoding="utf-8"))
+    d2.get("styles", {}).pop("h1-grad", None)
+    plain.write_text(json.dumps(d2, ensure_ascii=False), encoding="utf-8")
+    plain_html = plain.with_suffix(".export.html")
+    r = subprocess.run([str(EXPORT_BIN), str(plain), str(plain_html)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip())
+    pcss = plain_html.read_text(encoding="utf-8")
+    check("deck 不写 h1-grad 时内置渐变类仍生效（span 规则存在）",
+          ".c-h1-grad > .tx > span{background:linear-gradient(" in pcss, True)
+    check("纯色方案在 span 级压住内置渐变（jbf-blue 覆盖规则带 > .tx > span）",
+          'html[data-theme="jbf-blue"] .c-h1-grad > .tx > span{' in pcss, True)
 
     print("\n⑤ 设计约束（design：设计原则 / 配色原则 / PPT 设计规范）")
     m = re.search(r'<script type="application/json" id="theme-design">(.*?)</script>', css, re.S)

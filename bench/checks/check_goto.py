@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import EXPORT_BIN, build, chrome, export_html, report  # noqa: E402
 
 DECK = build("reference.hppt.json")
+DECK_JSON = json.loads(DECK.read_text(encoding="utf-8"))  # 目录只列章节页：用它算第 N 个章节是哪一页
 
 PROBE = r"""
 (function () {
@@ -66,7 +67,7 @@ PROBE = r"""
       });
       out.cases = cases;
 
-      // 目录抽屉（O 键）点第 3 项 → 应落在第 3 页
+      // 目录抽屉（O 键）只列章节页：点第 3 项 → 应落在第 3 个章节页
       doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'o', bubbles: true }));
       setTimeout(function () {
         var li = doc.querySelectorAll('#outline li, .outline li')[2];
@@ -123,9 +124,12 @@ def main() -> int:
         print(f"  {'✅' if ok else '❌'} {c['label']:8s} goto={c['goto']:4s} → 第 {c['landed']} 页"
               f" 「{c['title']}」({c['type']}) 计数器={c['pg']!r}")
         rows.append((f"目录「{c['label']}」跳到同名页", ok))
-    ok_outline = o.get("outlineJump") == 3
-    print(f"  {'✅' if ok_outline else '❌'} 目录抽屉点第 3 项 → 第 {o.get('outlineJump')} 页")
-    rows.append(("目录抽屉点第 3 项落在第 3 页", ok_outline))
+    # 目录只列章节页：第 3 项 = 第 3 个 section 页（从 deck 里算出来，不写死）
+    sections = [i + 1 for i, s in enumerate(DECK_JSON["slides"]) if (s.get("type") or "").strip() == "section"]
+    want_jump = sections[2] if len(sections) >= 3 else 3
+    ok_outline = o.get("outlineJump") == want_jump
+    print(f"  {'✅' if ok_outline else '❌'} 目录抽屉点第 3 项（第 3 个章节页）→ 第 {o.get('outlineJump')} 页（应为 {want_jump}）")
+    rows.append((f"目录抽屉只列章节页、点第 3 项落在第 {want_jump} 页", ok_outline))
 
     passed = sum(1 for _, ok in rows if ok)
     print(f"\n{passed}/{len(rows)} 通过 → bench/reports/report-goto.md")

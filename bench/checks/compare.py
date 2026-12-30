@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import chrome, export_html, ref_html, rel, report  # noqa: E402
+from common import build, chrome, export_html, ref_html, rel, report  # noqa: E402
 REFERENCE = ref_html()
 OURS = export_html("bench.export.html")
 
@@ -198,6 +198,14 @@ def main() -> int:
     ref = probe(REFERENCE)
     ours = probe(OURS)
 
+    # 目录抽屉「只列章节页」（data-type="section"）是我们的有意差异：
+    # 参考件列全部 25 页，我们只列 6 个章节页 → 这两条期望从 deck 里算出来
+    deck_path = build("bench.hppt.json")
+    deck_slides = json.loads(deck_path.read_text(encoding="utf-8"))["slides"]
+    sections = [i + 1 for i, s in enumerate(deck_slides) if (s.get("type") or "").strip() == "section"]
+    want_entries = len(sections) or len(deck_slides)
+    want_outline_jump = sections[4] if len(sections) >= 5 else (sections[-1] if sections else 5)
+
     checks = [
         ("幻灯片数", "slides", "==", 25),
         ("页型构成", "types", "==", ref["types"]),
@@ -207,7 +215,7 @@ def main() -> int:
         ("进度条宽度（初始）", "progressWidth", "==", ref["progressWidth"]),
         ("上一页/下一页按钮数", "navButtons", "==", ref["navButtons"]),
         ("目录按钮存在", "outlineBtn", "==", ref["outlineBtn"]),
-        ("目录条目数", "outlineEntries", "==", ref["outlineEntries"]),
+        ("目录只列章节页（条目数）", "outlineEntries", "==", want_entries),
         ("主题按钮存在", "themeBtn", "==", ref["themeBtn"]),
         ("快捷键提示条存在", "hint", "==", ref["hint"]),
         ("→ → 翻页（+2）", "afterTwoRight", "==", ref["afterTwoRight"]),
@@ -218,7 +226,7 @@ def main() -> int:
         ("End 到最后一页", "afterEnd", "==", ref["afterEnd"]),
         ("Home 回第一页", "afterHome", "==", ref["afterHome"]),
         ("点圆点跳第 7 页", "afterDotClick", "==", ref["afterDotClick"]),
-        ("点目录第 5 条跳页", "afterOutlineClick", "==", ref["afterOutlineClick"]),
+        (f"点目录第 5 条 → 第 {want_outline_jump} 页（第 5 个章节页）", "afterOutlineClick", "==", want_outline_jump),
         ("播放按钮存在", "playBtn", "==", ref["playBtn"]),
         ("autoStart：载入即播放", "playingAtStart", "==", ref["playingAtStart"]),
         ("P 键暂停", "pausedAfterP", "==", ref["pausedAfterP"]),

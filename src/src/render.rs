@@ -93,8 +93,15 @@ fn scheme_style_rules(deck: &Deck) -> String {
             }
             let body: String = decls.iter().map(|(k, v)| decl_of(k, v)).collect();
             out.push_str(&format!("html[data-theme=\"{id}\"] .c-{class}{{{body}}}"));
-            if let Some(base) = deck.styles.get(class) {
-                if is_text_gradient(base) {
+            // 基准类（deck.styles 或内置 `h1-grad`）是「渐变文字」时，绘制属实在 `.tx > span` 上，
+            // 覆盖必须连 span 一起发 —— 否则把 `h1-grad` 改成纯色的方案（如 jbf-blue）压不住渐变
+            let base = deck
+                .styles
+                .get(class)
+                .cloned()
+                .or_else(|| crate::model::builtin_styles().get(class).cloned());
+            if let Some(base) = base {
+                if is_text_gradient(&base) {
                     out.push_str(&format!(
                         "html[data-theme=\"{id}\"] .c-{class} > .tx > span{{{body}}}"
                     ));
@@ -1335,12 +1342,21 @@ const EXPORT_JS: &str = r#"(function(){
     });
   }
 
+  // 目录只列「章节页」（data-type="section"）；一页章节都没有时退回列全部页，保证目录仍可用
+  var outlineIdx=[];
   function buildOutline(){
     if(!outlineList) return;
-    slides.forEach(function(s,k){
+    var secs=[];
+    slides.forEach(function(s,k){ if((s.getAttribute('data-type')||'').trim()==='section') secs.push(k); });
+    outlineIdx = secs.length ? secs : slides.map(function(_s,k){ return k; });
+    var bySection = outlineIdx.length !== slides.length;
+    outlineIdx.forEach(function(k,ord){
+      var s=slides[k];
       var li=document.createElement('li');
+      li.setAttribute('data-i',String(k));
       var b=document.createElement('b');
-      b.textContent=(k+1);
+      // 编号 = 章节顺序号（01 / 02 …），不是页码；退回列全部页时才用页码
+      b.textContent = bySection ? (ord<9?'0':'')+(ord+1) : String(k+1);
       li.appendChild(b);
       li.appendChild(document.createTextNode(s.getAttribute('data-title')||s.getAttribute('data-slide-id')||''));
       li.addEventListener('click',function(){ if(apRunning) apStop(); show(k); closeOutline(); });
@@ -1495,8 +1511,11 @@ const EXPORT_JS: &str = r#"(function(){
       });
     }
     if(outlineList){
-      Array.prototype.forEach.call(outlineList.children,function(li,k){
-        li.classList.toggle('on',k===i);
+      // 目录只列章节：高亮「当前页所在的章节」（退回列全部页时就是精确匹配）
+      var cur=-1;
+      for(var q=0;q<outlineIdx.length;q++){ if(outlineIdx[q]<=i) cur=outlineIdx[q]; }
+      Array.prototype.forEach.call(outlineList.children,function(li){
+        li.classList.toggle('on',parseInt(li.getAttribute('data-i'),10)===cur);
       });
     }
     if(prevBtn) prevBtn.disabled=(i===0);
@@ -2023,6 +2042,60 @@ mod prefix_tests {
 mod theme_mode_tests {
     use super::{export_document, export_document_with_scheme, preview_shell_with_scheme};
     use crate::model::{Deck, Theme};
+
+    #[test]
+    fn title_gradient_is_text_gradient_not_element_background() {
+        // 封面：`h1` + 内置渐变类 `h1-grad`（deck 不写 styles["h1-grad"]，走 builtin_styles）
+        let mut deck = Deck::default();
+        deck.slides = crate::model::slides_from_markdown_with(
+            "# 封面标题\n\n`标签`\n\n> 副标题\n\n- 甲\n\n## 内容页\n\n- 要点\n\n# THANKS\n\n> 感谢观看\n",
+            "dark",
+        );
+        assert_eq!(deck.slides[0].elements[1].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
+
+        let html = export_document(&deck);
+        // ① 渐变只发给 `.c-h1-grad > .tx > span`（文字），元素本身那条规则里没有 background
+        assert!(
+            html.contains(".c-h1-grad > .tx > span{background:linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet));"),
+            "渐变应落在内层 span 上"
+        );
+        // 元素级 `.c-h1-grad{…}` 要么不出现（渐变类的 own 声明为空），要么不含任何 background；
+        // 无论哪种，都不存在「把渐变铺在元素背景上」的规则
+        let mut base_rules = 0usize;
+        for (i, _) in html.match_indices(".c-h1-grad{") {
+            let ctx = &html[..i];
+            if ctx.rfind("html[data-theme").map(|p| p + 40 > i).unwrap_or(false) {
+                continue; // 方案级覆盖（`html[data-theme=…] .c-h1-grad{…}`）在后面单独看
+            }
+            base_rules += 1;
+            let body = html[i..].split('}').next().unwrap_or("");
+            assert!(!body.contains("background:"), "元素本身不该有 background：{body}");
+            assert!(!body.contains("linear-gradient"), "渐变不该铺在元素背景上：{body}");
+        }
+        assert!(
+            !html.contains(".c-h1-grad{background") && !html.contains(".c-h1-grad{background-image"),
+            "h1-grad 的 background 只能出现在 `> .tx > span` 上（基准规则数={base_rules}）"
+        );
+
+        // ② span 规则带 background-clip:text + 透明文字填充
+        assert!(html.contains("-webkit-background-clip:text;background-clip:text;color:transparent;"));
+
+        // ③ 纯色方案（jbf-blue）必须连 span 一起压住内置渐变 —— 否则「改成纯色标题」只压到元素层
+        assert!(
+            html.contains("html[data-theme=\"jbf-blue\"] .c-h1-grad{"),
+            "方案应在元素层覆盖 h1-grad"
+        );
+        assert!(
+            html.contains("html[data-theme=\"jbf-blue\"] .c-h1-grad > .tx > span{"),
+            "方案必须在 span 层覆盖 h1-grad（内置类也要）"
+        );
+        // ④ 尾页同样挂渐变类
+        assert_eq!(
+            deck.slides[2].elements[0].classes,
+            vec!["h1".to_string(), "h1-grad".to_string()]
+        );
+        assert!(deck.slides[2].elements[0].frame.y + 64.0 < 720.0);
+    }
 
     #[test]
     fn hover_group_emits_shared_hover_selectors() {

@@ -15,7 +15,7 @@
 | 进度条宽度（初始） | `progressWidth` | `4%` | `4%` | ✅ |
 | 上一页/下一页按钮数 | `navButtons` | `2` | `2` | ✅ |
 | 目录按钮存在 | `outlineBtn` | `True` | `True` | ✅ |
-| 目录条目数 | `outlineEntries` | `25` | `25` | ✅ |
+| 目录只列章节页（条目数） | `outlineEntries` | `6` | `6` | ✅ |
 | 主题按钮存在 | `themeBtn` | `True` | `True` | ✅ |
 | 快捷键提示条存在 | `hint` | `True` | `True` | ✅ |
 | → → 翻页（+2） | `afterTwoRight` | `3` | `3` | ✅ |
@@ -26,7 +26,7 @@
 | End 到最后一页 | `afterEnd` | `25` | `25` | ✅ |
 | Home 回第一页 | `afterHome` | `1` | `1` | ✅ |
 | 点圆点跳第 7 页 | `afterDotClick` | `7` | `7` | ✅ |
-| 点目录第 5 条跳页 | `afterOutlineClick` | `5` | `5` | ✅ |
+| 点目录第 5 条 → 第 18 页（第 5 个章节页） | `afterOutlineClick` | `18` | `18` | ✅ |
 | 播放按钮存在 | `playBtn` | `True` | `True` | ✅ |
 | autoStart：载入即播放 | `playingAtStart` | `True` | `True` | ✅ |
 | P 键暂停 | `pausedAfterP` | `True` | `True` | ✅ |
@@ -42,7 +42,7 @@
 | `afterDotClick` | `7` | `7` |
 | `afterEnd` | `25` | `25` |
 | `afterHome` | `1` | `1` |
-| `afterOutlineClick` | `5` | `5` |
+| `afterOutlineClick` | `5` | `18` |
 | `afterTwoRight` | `3` | `3` |
 | `counter` | `1 / 25` | `1 / 25` |
 | `counterAfterNav` | `3 / 25` | `3 / 25` |
@@ -56,7 +56,7 @@
 | `navButtons` | `2` | `2` |
 | `outlineBtn` | `True` | `True` |
 | `outlineClosedByEsc` | `True` | `True` |
-| `outlineEntries` | `25` | `25` |
+| `outlineEntries` | `25` | `6` |
 | `outlineOpenByKey` | `True` | `True` |
 | `pausedAfterP` | `True` | `True` |
 | `playBtn` | `True` | `True` |

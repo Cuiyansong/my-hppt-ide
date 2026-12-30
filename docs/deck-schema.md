@@ -245,7 +245,7 @@
 | `dots` | `.dots i` | 底部圆点，三态 `on / done`，点击跳页 |
 | `counter` | `#pg` | 右下角 `3 / 25` |
 | `nav` | `[data-nav=prev|next]` | 上一页/下一页按钮，首末页 `disabled` |
-| `outline` | `#outline-btn` + `#outline li` | 目录抽屉：列出所有 `data-title`，当前页高亮，点击跳页 |
+| `outline` | `#outline-btn` + `#outline li` | 目录抽屉：**只列章节页**（`data-type="section"`，条目文字取 `data-title`）；**编号 = 章节顺序号 `01`/`02`…**（不是页码）；高亮「当前页所在的章节」；点击跳到该章节页。一页章节都没有的 deck 退回列全部页（此时编号才是页码） |
 | `hint` | `.hint` | 左下角快捷键提示 |
 
 **CSS 兼容性（`-webkit-` 前缀）**：`webkit_prefix_css()` 在**输出时**统一处理，不需要写在 deck 数据里。
@@ -511,10 +511,11 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | `` `kicker` ``（封面整行反引号） | badge：accent 小字（12px），压在标题上方 |
 | `> 副标题`（封面） | lead：17px `var(--fg)`，在标题下方 |
 | `- 标签`（封面里 0–3 条列表项） | 底部一排 tag：13px `var(--muted)`，横向排开 |
+| **`## 章节名`** | **章节页** `layout:"content"` / `type:"section"`：大号序号 `01`/`02`…（115px/800 `var(--accent)`）→ 章节标题 `classes:["h2"]`（纯色 40px/800）→ 可选 `> 导语`（17px）→ tag 行（章节里的 `- 标签`，最多 3 条） |
+| **`### 页标题`** | **章节下的独立 Slide** `layout:"content"` / `type:"content"`：标题 `classes:["h2"]`（纯色）+ 正文（要点/段落按原顺序拼进 `text`，`\n` 分隔） |
 | `# THANKS`（末页；THANK YOU / 谢谢 / 感谢 / 谢谢观看 / 感谢观看 / Q&A 同） | **尾页** `layout:"closing"` / `type:"thanks"`：54px/800 居中标题 + 一行 17px `var(--muted)` 副标（`> 感谢观看` 或默认「感谢观看」） |
-| `## 标题` / `### 标题` | 新起一页内容页：标题元素 `classes:["h2"]` / `["h3"]` |
 | `#### 小节` / `##### 小节` | 不开页，原样留在正文文本里（想用 h4/h5 排版可拆成单独文本元素并挂 `h4`/`h5`） |
-| `- 要点` / `* 要点` / `1. 要点` / `• 要点` | 正文一条（列表标记会被去掉，多行按原顺序拼进 `text`，`\n` 分隔） |
+| `- 要点` / `* 要点` / `1. 要点` / `• 要点` | 正文一条（列表标记会被去掉；在 `##` 章节页里则是 tag 行） |
 | `make_slide(layout, …)` | 默认：`title`/`closing` → `h1`，`content` → `h2`（`make_slide_n(..., "h3")` 可指定） |
 
 **首页 / 尾页的写法**（对照 `bench/build/reference.hppt.json` 的 `s1` / `s25`，提示词里也这么写）：
@@ -530,7 +531,14 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 - 大数据事业部
 - 2026-11-04
 
-## 第一页标题
+## 第一章：认识 Pi            ← 章节页（自动 01）
+
+> 这一章讲什么
+
+- 终端原生
+- 极简内核
+
+### Agent 循环                ← 章节下的独立 Slide
 
 - 要点一
 - 要点二
@@ -542,6 +550,13 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 
 版式的具体数字（页边距、各元素字号/颜色/对齐、主标题是否渐变）来自当前主题的 `design.spec.pages`
 （见 §8.3）：`slides_from_markdown_with(md, scheme_id)` 按方案取，`slides_from_markdown(md)` 等价 `dark`。
+
+**主标题样式匹配**：概要里只有首页与尾页用 `#`（主标题）——转换时挂 `["h1"]`，主题 `titleStyle: "grad"` 再挂
+`h1-grad`（文字渐变，端点 `--fg/--accent/--violet`），`"solid"` 只挂 `h1`（纯色）；内容页标题一律 `##`/`###`
+（`h2`/`h3`，不套渐变）。除首页/尾页之外不要用 `#`（否则会被判成封面或尾页），概要里也不写颜色/渐变/字号——
+这些全部由主题与 schema 决定。`OUTLINE_GUIDE` 与 `DEFAULT_OUTLINE_PROMPT` 都写明了这条；
+主题上下文里的「首页 / 尾页」行也点明「`#` 主标题自动套此 `titleStyle`（grad=文字渐变 / solid=纯色）」。
+单测：`ops_tests::outline_prompt_covers_cover_closing_and_title_style`。
 
 `model::outline_template()`（「新建 PPT 概要」的预填骨架）就是这套写法；
 `OUTLINE_GUIDE`（概要阶段机器协议）与 `DEFAULT_OUTLINE_PROMPT` 都把这三个约定写进去了，
@@ -610,7 +625,8 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | `element.states` / `transition` | `.e-{id}:hover{…}` / `.e-{id}.active{…}` + `.e-{id}{transition:…}` |
 | 元素本体 | `<div class="el el-text e-{id}" data-id="{id}" data-type="text">…</div>` |
 | `-webkit-` 前缀 | `render::webkit_prefix_css()` 给**所有生成的 CSS**（BASE/CHROME/EXPORT/PREVIEW/EDIT 常量、每页 `.e-*`/`.c-*`/`:hover`/`.active` 规则、`props`/`style`/`styles` 里的声明、以及 `deck.css`）自动补一份 `-webkit-` 声明，标准写法保留在后 |
-| 目录面板滚动 | `#outline{position:fixed;inset:0;overflow-y:auto;overscroll-behavior:contain}` —— 条目多时**只滚面板**，`html/body` 不出现滚动条；`openOutline()` 用 `li.on.scrollIntoView({block:'center'})` 把当前页滚进视野 |
+| 目录面板滚动 | `#outline{position:fixed;inset:0;overflow-y:auto;overscroll-behavior:contain}` —— 条目多时**只滚面板**，`html/body` 不出现滚动条；`openOutline()` 用 `li.on.scrollIntoView({block:'center'})` 把当前章节滚进视野 |
+| 目录只列章节 | `buildOutline()` 先收 `data-type="section"` 的页下标成 `outlineIdx`（没有就退回全部页）；`li[data-i]` 存真实页下标（跳页用），`li > b` 显示**章节顺序号** `01`/`02`…（退回全部页时显示页码），点击 `show(i)`；`show()` 里高亮 `outlineIdx` 中最后一个 `<= i` 的条目 |
 | 文字垂直居中 | `.el-text{display:flex;flex-direction:column;justify-content:center}` —— 文本块在 `frame` 框内**垂直居中**（框高常按多行/内边距给足，行高只有 1.2，不居中会贴框顶，pill/tag 看起来上偏） |
 | `theme.colors/fonts`、`meta.w/h` | `:root{--bg:…;--fg:…;--accent:…;--muted:…;--font-heading:…;--font-body:…;--w:1280px;--h:720px}` |
 | `css` | `<style id="user-css">…</style>`（**排在文档最后**，可覆盖元素类规则） |
@@ -770,6 +786,13 @@ Rust 侧类型：`model::DesignSpec` / `DesignColor` / `DesignRules` / `DesignPa
     "lead":  { "size": 17, "color": "var(--fg)", "align": "left", "h": 30, "gap": 4 },
     "tag":   { "size": 13, "color": "var(--muted)", "align": "center", "h": 28, "gap": 16, "max": 3 }
   },
+  "section": {                    // 章节页（`## 章节名`）
+    "margin": 64, "top": 251,
+    "num":   { "size": 115, "weight": 800, "color": "var(--accent)", "align": "left", "h": 115, "gap": 4 },
+    "title": { "size": 40, "weight": 800, "color": "var(--fg)", "align": "left", "h": 48, "gap": 12 },
+    "lead":  { "size": 17, "color": "var(--fg)", "align": "left", "h": 30, "gap": 8 },
+    "tag":   { "size": 13, "color": "var(--muted)", "align": "center", "h": 28, "gap": 12, "max": 3 }
+  },
   "closing": {
     "titleStyle": "grad", "margin": 64, "top": 310,
     "title": { "size": 54, "weight": 800, "color": "var(--fg)", "align": "center", "h": 64, "gap": 8 },
@@ -788,7 +811,17 @@ Rust 侧类型：`model::DesignSpec` / `DesignColor` / `DesignRules` / `DesignPa
 **主标题渐变样式在主题里的落点**：主题只给 `titleStyle`（grad/solid）；
 CSS 本身是内置命名样式类 **`h1-grad`**（`model::builtin_styles()`）：
 `background: linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet)); background-clip: text; color: transparent`——
-三个端点全是主题变量，所以换方案时渐变颜色自动跟着变。它和 `h1`–`h5` 一样是**内置类**（`validate` 认、渲染器每页发 `.c-h1-grad`），
+三个端点全是主题变量，所以换方案时渐变颜色自动跟着变。
+
+**是「文字渐变」不是「元素背景渐变」**（走查项，`check_scheme.py` ⑥ + 单测
+`render::theme_mode_tests::title_gradient_is_text_gradient_not_element_background` 守着）：
+
+| 位置 | 实际输出 |
+| --- | --- |
+| 元素 `.el.c-h1-grad` | **没有任何 background**（`h1-grad` 的绘制声明全下沉到 span；CSSOM 读出来是 `background-image: none`） |
+| 内层 `.c-h1-grad > .tx > span` | `background:linear-gradient(…);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent` |
+| 渐变盒宽度 | = 文字宽（实测 span 338px vs 元素 1152px），尾段颜色不会铺到右侧空白 |
+| 纯色方案（jbf-blue） | 连 span 一起覆盖：`html[data-theme="jbf-blue"] .c-h1-grad > .tx > span{…background:none;color:var(--fg)…}`，所以就算 deck 的标题挂着 `h1-grad` 也会变纯色（覆盖规则对**内置** `h1-grad` 同样生效） |它和 `h1`–`h5` 一样是**内置类**（`validate` 认、渲染器每页发 `.c-h1-grad`），
 deck 的 `styles["h1-grad"]` 与方案的 `scheme.styles["h1-grad"]` 继续覆盖它（`jbf-blue` 就是把它覆盖成纯色的那条）。
 转换器 `slides_from_markdown_with(md, scheme_id)`（app 里传 `active_scheme_id()`）按所选方案的 `pages` 排版：
 dark / jbf-dark 的封面与尾页标题挂 `["h1","h1-grad"]`，light / jbf-blue 只挂 `["h1"]` 且边距 60 而不是 64。

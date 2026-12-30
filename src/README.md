@@ -95,17 +95,24 @@ cargo run -- --help                      # 用法
 **概要 → 工程的首页 / 尾页约定**（对照 `bench/build/reference.hppt.json` 的 `s1` / `s25`）：
 
 ```
-# Pi Agent 介绍            ← 第一页 `#` = 封面
+# Pi Agent 介绍            ← 第一页 `#` = 封面（主标题）
 `技术分享 · 2026`          ← badge（accent 小字）
 > 极简、可扩展的终端 AI 编程智能体   ← lead 副标题
 - 技术分享 / - 大数据事业部 / - 2026-11-04   ← tag 行（0–3 条）
 
-## 第一页标题               ← 内容页
+## 第一章：认识 Pi           ← `##` = 章节页（自动大号序号 01，+ 标题 + 导语 + tags）
+> 这一章讲什么
+- 终端原生
+
+### Agent 循环              ← `###` = 章节下的独立 Slide（标题 h2 纯色 + 要点）
 - 要点一
 
 # THANKS                   ← 末页 = closing
 > 感谢观看                  ← 副标（缺省「感谢观看」）
 ```
+
+层级固定为：`#` 主标题（只用于首页/尾页）· `##` 章节页 · `###` 章节下的独立 Slide；`####`+ 是页内小节。
+`outline_from_deck` 按同一层级写回（section 页 → `##`，普通页 → `###`），`outline_template()` 也是这套示范。
 
 `model::slides_from_markdown_with(md, scheme_id)` 按这套写法生成 `layout:"title"` / `"closing"` 版式，
 **所有数字都取当前主题的 `design.spec.pages`**（`margin` / `top` / badge·title·lead·tag·sub 的 size·weight·color·align·h·gap·max，
@@ -223,7 +230,7 @@ key 清单定义在代码里（`THEME_COLOR_KEYS` = `bg/fg/accent/muted`，`THEM
 **阶段 ② 工程的要点**
 
 - 画布工具栏：`撤销 · 重做 ｜ 页面 ▾ ｜ ＋元素 ▾`（Actions 与菜单同一套）；比例 / 缩放仍在「视图」菜单里。
-- 「属性 / 控制台」与「AI Chat」都可折叠（标题条箭头）；折叠/展开会换 `h_resizable` 的 id 重新初始化布局
+- 「属性 / 控制台」与「AI Chat」都可折叠（标题条箭头）；**「属性 / 控制台」默认折叠**（只留 36px 标题条，把画布让出来；`App::console_collapsed` 初始 `true`，点标题条展开），「AI Chat」默认展开；折叠/展开会换 `h_resizable` 的 id 重新初始化布局
   （`resizable_panel::size` 只在首次布局生效）。
 - **AI Chat 面板宽度**：默认 **30% 窗口宽**，最大可拖到 **50%**（`App::chat_panel_width()`，`win_w` 每帧从
   `window.bounds()` 刷新，所以窗口变大时上限跟着变）；① 概要阶段右栏同一套规则。
@@ -521,6 +528,17 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
   概要模式（消息 = `outline_msgs`，同样不显示上下文说明行；回复里的 ` ```markdown ` 整篇替换概要）。
   两个模式的消息列表、清空按钮、上下文都各自独立。
 
+**推荐提示词（点一下即发送）**：两个阶段的对话面板在输入框上方都有「可以试试」+ tag 行的推荐词，
+点 tag = 把该文字写进输入框并立刻发送（等同用户自己输入），上一条还在等回复时不重复发、也不清空输入框。
+
+| 阶段 | 推荐词（`OUTLINE_SUGGESTIONS` / `DECK_SUGGESTIONS`，各 5 条、互不重复） |
+| --- | --- |
+| ① 概要 | 优化和润色 · 补上首页和尾页 · 按章节拆成更多页 · 把标题改成结论句 · 压缩到 6 页以内 |
+| ② 工程 | 整体美化排版 · 按主题规范统一配色与字号 · 调整留白和栅格 · 精简特效、突出结论 · 检查交互与步骤 |
+
+实现：`send_chat` 拆成「读输入框 → 清空 → `send_chat_text`」，tag 的 `on_click` 先 `set_value` 再调 `send_chat`，
+发送逻辑只有一份；单测 `ops_tests::chat_suggestions_are_stage_specific` 守着两份常量。
+
 ## API Key 的显示与保护（配置 → 大模型配置…）
 
 - **界面只显示打码串**：`store::mask_secret(key)` = 头 4 位 + 8 个 `*` + 尾 4 位（`sk-b********74f2`），
@@ -575,7 +593,7 @@ store::config_path()      // → gpui-demo/.hppt-ide/config.json
 | 字段 | 用在哪 | 拼在哪 | 默认值（`store::DEFAULT_*`） |
 | --- | --- | --- | --- |
 | `system_prompt` | 全局，两阶段都带 | `call_model` 里 system 消息开头 | `DEFAULT_SYSTEM_PROMPT`：「你是 my-hppt-ide（HTML 幻灯片编辑器）里的助手，回答尽量简短、可执行。」 |
-| `outline_prompt` | ① 概要 | `build_outline_context` 最前面 → 再 `OUTLINE_GUIDE` → 再当前 Markdown | `DEFAULT_OUTLINE_PROMPT`：润色原则（改写口语化表达、每页 3–5 条要点、每条 ≤20 字、保持 `#/##/###` 层级、不编造数据） |
+| `outline_prompt` | ① 概要 | `build_outline_context`：主题约束 → `outline_prompt` → `OUTLINE_GUIDE` → 当前 Markdown | `DEFAULT_OUTLINE_PROMPT`：润色原则（改写口语化表达、每页 3–5 条要点、每条 ≤20 字、保持层级、不编造数据）+ **版式约定**（首页 `# 主标题` + `` `kicker` `` + `> 副标题` + `- 标签`；尾页 `# THANKS` + `> 感谢观看`；内容页 `##`）+ **主标题样式匹配**（`#` = 主标题，自动套主题 `titleStyle`：grad 文字渐变 / solid 纯色；内容页一律 `##`/`###` 纯色；除首页尾页外不用 `#`；概要里不写颜色/渐变/字号） |
 | `deck_prompt` | ② 工程 | `build_chat_context`：**当前主题上下文**（`theme_chat_context`，第一段）→ 再 `deck_prompt` → 再压缩版 schema → 再全部 slides → 再 `OPS_GUIDE` | `DEFAULT_DECK_PROMPT`：**先声明优先级**（`【当前主题】`段的设计原则 / 配色原则 / 规范 / 禁用项最高，冲突一律以主题为准），再给「主题没写才用」的通用兜底（每页 ≤6 元素、留白优先；间距 / 字号 / 特效跟主题，未给才 64px 边距 + 8 倍数栅格、标题 40–48px / 正文 18px；颜色只用 CSS 变量不写死十六进制、面积守 `areaMax`、图表按图表色板取色；交互只用 `action/foldable/states/step`；不改 `themes.all.json`） |
 
 ```

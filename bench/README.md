@@ -240,7 +240,7 @@ python3 bench/checks/check_edit.py      # 6 项：适应窗口/100%/150%/回退 
 | `app/check_flow.py` | GPUI 桌面「概要→工程→预览导出」驱动回归（**手动跑**，需 `--features driver`） |
 | `reports/report*.md` | 最近一次各检查报告（纳入 git） |
 
-### 目录面板滚动 `check_outline.py`
+### 目录面板（只列章节 · 编号 = 章节号 + 滚动）`check_outline.py`
 
 导出 HTML 的 `#outline`（左下角 ☰ 目录）在条目多于视口时的滚动行为，25 页与 60 页各一组、每组 8 条：
 
@@ -280,7 +280,7 @@ python3 bench/checks/check_goto.py     # → bench/reports/report-goto.md（7/7�
 
 ### 外观方案 `check_scheme.py`
 
-`theme.schemes`（配色 P1 + 命名样式覆盖 P2 + 亮色独立盘 + `design` 约束）的行为检查，43 项：
+`theme.schemes`（配色 P1 + 命名样式覆盖 P2 + 亮色独立盘 + `design` 约束 + 标题渐变走查）的行为检查，52 项：
 
 ```bash
 python3 bench/checks/check_scheme.py     # → bench/reports/report-scheme.md（25/25）

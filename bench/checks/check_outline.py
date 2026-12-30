@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""导出 HTML 的「目录面板」滚动检查
+"""导出 HTML 的「目录面板」检查
 
 校验每一条：
   · 条目多于视口时，滚动发生在 #outline 面板内部（overflow-y:auto，scrollHeight > clientHeight）
   · 网页整体不出现滚动条（html/body 的 scrollWidth/Height == 视口），开/关目录都成立
-  · 面板滚到底能看到最后一项
-  · 打开目录时当前页自动滚进视野（在第 N 页打开，li.on 可见）
+  · 目录只列**章节页**（`data-type="section"`）：条目数 == 章节页数（没有章节页时才退回全部页）
+  · 条目前的编号 = **章节顺序号**（01 / 02 …），不是页码；退回列全部页时才用页码
+  · 面板滚到底能看到最后一项（条目多到需要滚时）
+  · 打开目录时当前页自动滚进视野（高亮的是「当前页所在章节」）
 
 用法: python3 bench/checks/check_outline.py
 """
@@ -35,6 +37,8 @@ PROBE = r"""
   const ol = doc.getElementById('outline');
   out.vp = [win.innerWidth, win.innerHeight];
   out.items = doc.querySelectorAll('#outline li').length;
+  // 每项编号（`b` 里的文字）：有章节页时是章节顺序号 01/02…，不是页码
+  out.nums = [].map.call(doc.querySelectorAll('#outline li b'), (b) => b.textContent.trim());
 
   // ① 目录关闭时：网页整体不滚
   out.docScrollClosed = [doc.documentElement.scrollWidth, doc.documentElement.scrollHeight];
@@ -132,21 +136,36 @@ def check(name: str, got, want) -> bool:
     return ok
 
 
-def run(deck: Path, label: str, vp, slide: int) -> list:
+def section_count(deck: Path) -> int:
+    """目录里应有的条目数：章节页数（`type == "section"`）；没有章节页时退回全部页"""
+    d = json.loads(deck.read_text(encoding="utf-8"))
+    n = sum(1 for s in d["slides"] if (s.get("type") or "").strip() == "section")
+    return n or len(d["slides"])
+
+
+def run(deck: Path, label: str, vp, slide: int, need_scroll: bool = True) -> list:
     html = export(deck, deck.with_name(deck.stem + ".export.html"))
     p = probe(html, vp[0], vp[1], slide)
+    want_items = section_count(deck)
     rows = []
-    print(f"\n{label}（视口 {vp[0]}×{vp[1]}，第 {slide} 页，共 {p['items']} 项）")
+    print(f"\n{label}（视口 {vp[0]}×{vp[1]}，第 {slide} 页，共 {p['items']} 项 / 章节 {want_items} 项）")
+    sec_nums = [f"{i + 1:02d}" for i in range(want_items)]
+    d = json.loads(deck.read_text(encoding="utf-8"))
+    has_sections = any((s.get("type") or "").strip() == "section" for s in d["slides"])
+    want_nums = sec_nums if has_sections else [str(i + 1) for i in range(want_items)]
     cases = [
+        ("目录只列章节页", p["items"], want_items),
+        ("编号 = 章节顺序号（不是页码）", p["nums"], want_nums),
         ("网页不滚（目录关）", p["docScrollClosed"], p["vp"]),
         ("面板 overflow-y", p["overflowY"], "auto"),
-        ("面板内容超出视口（需要滚）", p["scroll"][1] > p["client"][1], True),
         ("网页不滚（目录开）", p["docScrollOpen"], p["vp"]),
         ("当前页已滚进视野", p.get("activeVisible"), True),
-        ("面板滚到底", p["reachedBottom"], True),
         ("最后一项可见", p["lastVisible"], True),
         ("滚完网页仍不滚", p["docScrollAfter"], p["vp"]),
     ]
+    if need_scroll:
+        cases.insert(2, ("面板内容超出视口（需要滚）", p["scroll"][1] > p["client"][1], True))
+        cases.insert(6, ("面板滚到底", p["reachedBottom"], True))
     for name, got, want in cases:
         rows.append((f"{label} · {name}", check(name, got, want)))
     return rows
@@ -154,8 +173,10 @@ def run(deck: Path, label: str, vp, slide: int) -> list:
 
 def main():
     rows = []
-    rows += run(DECK, "25 页", (1280, 720), 19)
-    rows += run(build_big_deck(), "60 页", (1280, 720), 45)
+    # 25 页参考件：6 个章节页 → 目录 6 项（条目少，不需要滚）
+    rows += run(DECK, "25 页（6 章节）", (1280, 720), 19, need_scroll=False)
+    # 60 页副本：章节更多 → 目录需要滚动
+    rows += run(build_big_deck(), "60 页（多章节）", (1280, 720), 45)
     passed = sum(1 for _, ok in rows if ok)
     print(f"\n{passed}/{len(rows)} 通过 → bench/reports/report-outline.md")
     (report("report-outline.md")).write_text(

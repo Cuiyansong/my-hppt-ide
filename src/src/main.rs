@@ -164,7 +164,7 @@ pub struct App {
     outline_undo: Vec<String>,
     /// 概要对应的 `.md` 路径（从 .md 导入时确定；生成时用于落盘）
     outline_path: Option<PathBuf>,
-    /// ② 阶段下面「属性 / 控制台」面板折叠起来了（只留标题条，把画布让出来）
+    /// ② 阶段下面「属性 / 控制台」面板折叠起来了（只留标题条，把画布让出来）—— **默认就是折叠的**
     console_collapsed: bool,
     /// ② 阶段右侧 AI Chat 面板折叠起来了
     chat_collapsed: bool,
@@ -587,7 +587,8 @@ impl App {
                 outline_msgs: Vec::new(),
                 outline_undo: Vec::new(),
                 outline_path: None,
-                console_collapsed: false,
+                // 「属性 / 控制台」默认收起（只留标题条），把画布让出来；点标题条可展开
+                console_collapsed: true,
                 chat_collapsed: false,
                 win_w: 1180.,
                 pending_generate: None,
@@ -3457,10 +3458,26 @@ impl App {
     /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复    /// AI Chat：把输入框里的内容作为用户消息追加，并生成一条回复
     ///
     /// 目前没有接入模型 —— `chat_reply()` 里是占位回复，替换那个函数即可接真实 API。
+    /// 回车 / 点「发送」：读输入框 → 清空 → 走 `send_chat_text`
     fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
+        }
+        // 上一条还在等回复：不发、也不清空输入框（点推荐 tag 也是这个口径，不会白丢文字）
+        if self.chat_busy {
+            self.status = "上一条还在回复中，等它回来再发".into();
+            cx.notify();
+            return;
+        }
+        self.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.send_chat_text(text, cx);
+    }
+
+    /// 发送一条文本：输入框和「推荐提示词 tag」（点一下直接当用户输入发出去）都走这里
+    fn send_chat_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() || self.chat_busy {
+            return; // 上一条还在等回复时不重复发
         }
         // 概要模式走自己的消息列表与上下文（协议不同：markdown 重写 vs ops 改稿）
         let outline = self.is_outline();
@@ -3475,7 +3492,6 @@ impl App {
                 text,
             });
         }
-        self.chat_input.update(cx, |s, cx| s.set_value("", window, cx));
         // 刚发出去：面板底部显示「AI 正在思考…」，清掉上一次的「已回复」提示，滚到底
         self.chat_busy = true;
         self.chat_reply_note = "".into();
@@ -3826,6 +3842,62 @@ impl App {
                             ),
                     )
                 },
+            )
+            // 推荐提示词：文字 + tag（点一下直接当用户输入发出去）
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        Label::new("可以试试")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(
+                                (if outline {
+                                    OUTLINE_SUGGESTIONS.as_slice()
+                                } else {
+                                    DECK_SUGGESTIONS.as_slice()
+                                })
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, text)| {
+                                    let text = *text;
+                                    let sid = SharedString::from(format!(
+                                        "chat-sug-{}-{ix}",
+                                        if outline { "outline" } else { "deck" }
+                                    ));
+                                    div()
+                                        .id(sid)
+                                        .cursor_pointer()
+                                        .child(
+                                            gpui_kit::component::tag::Tag::secondary()
+                                                .rounded_full()
+                                                .child(
+                                                    Label::new(text)
+                                                        .text_xs()
+                                                        .text_color(
+                                                            cx.theme().secondary_foreground,
+                                                        ),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                // 当作真实输入：登记到输入框 + 走发送流程
+                                                this.chat_input.update(cx, |s, cx| {
+                                                    s.set_value(text.to_string(), window, cx)
+                                                });
+                                                this.send_chat(window, cx);
+                                            },
+                                        ))
+                                }),
+                            ),
+                    ),
             )
             .child(
                 v_flex()
@@ -4866,6 +4938,24 @@ fn version_line() -> String {
 }
 
 /// 上下文总长度上限（字符）：超了只截末尾并标明，避免把请求撑爆。
+/// ① 概要对话的「推荐提示词」（文字 + tag 形式，点一下直接当作输入发出去）
+pub const OUTLINE_SUGGESTIONS: [&str; 5] = [
+    "优化和润色",
+    "补上首页和尾页",
+    "按章节拆成更多页",
+    "把标题改成结论句",
+    "压缩到 6 页以内",
+];
+
+/// ② 工程对话的「推荐提示词」（同上）
+pub const DECK_SUGGESTIONS: [&str; 5] = [
+    "整体美化排版",
+    "按主题规范统一配色与字号",
+    "调整留白和栅格",
+    "精简特效、突出结论",
+    "检查交互与步骤",
+];
+
 const CHAT_CONTEXT_MAX_CHARS: usize = 160_000;
 
 /// 去掉 JSON 里的无意义空白（字符串内部不动），减少 token。
@@ -4952,14 +5042,21 @@ fn reply_note(shown: &str) -> SharedString {
 /// 概要模式协议：告诉模型它可以直接整篇重写大纲
 const OUTLINE_GUIDE: &str = r#"【概要改稿协议】
 你在帮用户写一份 PPT 概要（Markdown）。约定：
-- `#` / `##` / `###` 开头的行各起一页，标题文字就是该页标题；其后到下一个标题之间的文字是该页正文（每行一条要点）。
+- 层级就是页面结构：`# 主标题` 只用于首页（封面）与尾页；`## 章节名` 是**章节页**；`### 页标题` 是**章节下的独立 Slide**。
+  每个标题后到下一个标题之间的文字是该页内容（每行一条）。
 - **首页（封面）**：第一页用 `# 标题`，紧随其后的写法决定封面元素（对照参考件首页）：
   -  `` `kicker` ``（整行用反引号包起来，≤14 字，如 `技术分享 · 2026`）→ 顶部 badge（accent 小字）
   -  `> 副标题`（一行，≤20 字）→ lead 副标题（说明这份 PPT 讲什么）
   -  `- 标签`（0–3 条：部门 / 场合 / 日期）→ 底部一排 tag
+- **章节页（`## 章节名`）**：自动生成大号序号（01 / 02 …）+ 章节标题 + tag 行；可跟一行 `> 导语` 和 0–3 条 `- 标签`。
+- **章节下的独立 Slide（`### 页标题`）**：下面每行 `- 要点` 一条，一页只讲一件事；内容多就多开几个 `###`，不要为了压页数而合并或删减。
 - **尾页**：最后一页写 `# THANKS`（或 谢谢 / 感谢 / 谢谢观看 / Q&A）+ `> 感谢观看`（一行），会生成 closing 尾页。
-- **内容页**：`## 标题`（或 `###`），下面每行 `- 要点` 一条；一页 3–5 条，每条 ≤20 字。标题写结论句而不是名词堆叠。
-- 缺首页或尾页时请补上（首页 `#` + 尾页 `# THANKS`），中间页顺序不要乱。
+- **主标题样式匹配**：只有 `#` 是主标题（自动套当前主题的 `titleStyle`：`grad` 主题渐变、`solid` 主题纯色，
+  渐变端点取主题变量 `--fg/--accent/--violet`）；`##` / `###` 标题都是纯色。除首页/尾页外不要用 `#`。
+  概要里**不要写颜色 / 渐变 / 字号**——那些由主题和 deck schema 决定。
+- **内容多时不压缩**：不要总结、不要为凑字数而删改信息；先拆成更多 `###` 页 / 更多 `##` 章节，
+  只有用户明确要求「精简 / 浓缩 / 控制在 N 页」时才概括合并。
+- 缺首页或尾页时请补上（首页 `#` + 尾页 `# THANKS`），章节与页的顺序不要乱。
 - 需要修改概要时：在回复里放一个 ```markdown 代码块，内容是**完整**改写后的概要（不是 diff，也不是片段）。
   我会立即用它整篇替换左侧编辑器里的内容，用户可撤销。
 - 代码块外面的文字是给人看的简短说明。
@@ -7052,7 +7149,9 @@ fn theme_chat_context(deck: &Deck, scheme_id: &str) -> String {
                     ));
                 }
                 if !p1.is_empty() {
-                    out.push_str(&format!("首页 / 尾页：{p1}\n"));
+                    out.push_str(&format!(
+                        "首页 / 尾页：{p1}（概要/正文里的 `#` 主标题自动套此 titleStyle：grad=文字渐变 / solid=纯色）\n"
+                    ));
                 }
             }
         }
@@ -8003,6 +8102,46 @@ mod ops_tests {
     }
 
     #[test]
+    fn outline_prompt_covers_cover_closing_and_title_style() {
+        use crate::store::DEFAULT_OUTLINE_PROMPT as O;
+        // 首页 / 尾页 / 章节页 / 独立 Slide 四级写法
+        for k in [
+            "首页（封面）",
+            "# 主标题",
+            "`kicker`",
+            "> 副标题",
+            "- 标签",
+            "## 章节名",
+            "章节页",
+            "### 页标题",
+            "独立 Slide",
+            "尾页",
+            "# THANKS",
+            "> 感谢观看",
+        ] {
+            assert!(O.contains(k), "概要提示词缺：{k}");
+        }
+        // 主标题样式匹配：只有 `#` 是主标题（套主题 titleStyle），## / ### 都是纯色
+        assert!(O.contains("主标题样式匹配"), "应有一节讲主标题样式匹配");
+        assert!(O.contains("titleStyle"), "应点明样式来自主题 titleStyle");
+        assert!(O.contains("渐变") && O.contains("纯色"), "应说明渐变/纯色两种情形");
+        assert!(O.contains("不要在概要里写颜色 / 渐变 / 字号"), "不该让模型自己写样式");
+        assert!(O.contains("除首页/尾页外不要用 `#`"), "`#` 只能用于首页/尾页");
+        // 内容多时：默认拆更多 Slide，不压缩不设字数上限（除非用户要求浓缩）
+        assert!(O.contains("不要压缩、不要总结"), "内容多时不该先压缩/总结");
+        assert!(O.contains("更多 `###` 独立 Slide"), "应优先拆成更多 Slide");
+        assert!(O.contains("只有用户明确要求「精简 / 浓缩 / 控制在 N 页」时"), "压缩只在用户要求时做");
+        assert!(!O.contains("每条尽量不超过 20 字"), "不应再规定字数上限");
+        assert!(!O.contains("每页 3–5 条要点"), "不应再限制每页要点条数");
+        // 主题上下文里也点明 `#` 主标题会自动套 titleStyle（两处口径一致）
+        let deck = model::new_deck();
+        let ctx = crate::build_outline_context(&deck, "jbf-dark", O, "# T\n");
+        assert!(ctx.contains("首页 / 尾页："), "主题上下文应带首页/尾页规范");
+        assert!(ctx.contains("`#` 主标题自动套此 titleStyle"), "主题上下文应点明 # 与 titleStyle 的绑定");
+        assert!(ctx.contains("grad=文字渐变 / solid=纯色"), "应解释 grad/solid 的含义");
+    }
+
+    #[test]
     fn deck_prompt_defers_to_theme_design() {
         use crate::build_chat_context;
         use crate::store::DEFAULT_DECK_PROMPT as P;
@@ -8064,6 +8203,23 @@ mod ops_tests {
     }
 
     #[test]
+    fn chat_suggestions_are_stage_specific() {
+        use crate::{DECK_SUGGESTIONS, OUTLINE_SUGGESTIONS};
+        // 两阶段都给满 5 条、互不重复
+        assert_eq!(OUTLINE_SUGGESTIONS.len(), 5);
+        assert_eq!(DECK_SUGGESTIONS.len(), 5);
+        let mut all: Vec<&str> = OUTLINE_SUGGESTIONS.iter().chain(DECK_SUGGESTIONS.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 10, "两阶段的推荐词不该撞车：{all:?}");
+        // 例子里的「优化和润色」在概要阶段，且两阶段内容确实不同（概要改结构、工程改样式）
+        assert!(OUTLINE_SUGGESTIONS.contains(&"优化和润色"));
+        assert!(OUTLINE_SUGGESTIONS.iter().any(|s| s.contains("尾页")));
+        assert!(DECK_SUGGESTIONS.iter().any(|s| s.contains("主题")));
+        assert!(DECK_SUGGESTIONS.iter().all(|s| !OUTLINE_SUGGESTIONS.contains(s)));
+    }
+
+    #[test]
     fn theme_context_carries_design_constraints() {
         use crate::theme_chat_context;
         let deck = model::new_deck();
@@ -8118,10 +8274,16 @@ mod ops_tests {
             "`kicker`",
             "`> 副标题`",
             "`- 标签`",
+            "**章节页（`## 章节名`）**",
+            "**章节下的独立 Slide（`### 页标题`）**",
             "**尾页**",
             "# THANKS",
             "> 感谢观看",
             "closing 尾页",
+            "**主标题样式匹配**",
+            "titleStyle",
+            "不要写颜色 / 渐变 / 字号",
+            "**内容多时不压缩**",
         ] {
             assert!(ctx.contains(k), "概要协议缺写法说明：{k}");
         }

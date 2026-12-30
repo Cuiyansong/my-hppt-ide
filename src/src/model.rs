@@ -612,6 +612,9 @@ pub struct DesignRules {
 pub struct DesignPages {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<PageSpec>,
+    /// 章节页（`## 章节名`）：大号序号 + 标题 + tag
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<PageSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closing: Option<PageSpec>,
 }
@@ -630,6 +633,9 @@ pub struct PageSpec {
     pub top: Option<f32>,
     #[serde(default)]
     pub badge: Option<TextSpec>,
+    /// 章节页的大号序号（`01` / `02` …）
+    #[serde(default)]
+    pub num: Option<TextSpec>,
     #[serde(default)]
     pub title: Option<TextSpec>,
     #[serde(default)]
@@ -1690,7 +1696,9 @@ impl Deck {
 /// 概要模式（新建 PPT 概要）的预填骨架：3 页，`#` / `##` 各起一页。
 pub fn outline_template() -> &'static str {
     "# 未命名演示\n\n`主题标签`\n\n> 一句话说明这次分享的主题。\n\n- 部门\n- 日期\n\n\
-## 第一页标题\n\n- 要点一\n- 要点二\n\n## 第二页标题\n\n- 要点一\n- 要点二\n\n\
+## 第一章：背景\n\n> 这一章讲什么\n\n- 标签一\n- 标签二\n\n\
+### 第一页标题\n\n- 要点一\n- 要点二\n\n### 第二页标题\n\n- 要点一\n- 要点二\n\n\
+## 第二章：方案\n\n- 标签\n\n### 方案概览\n\n- 要点一\n\n\
 # THANKS\n\n> 感谢观看\n"
 }
 
@@ -1733,10 +1741,11 @@ pub fn slides_from_markdown_with(text: &str, scheme_id: &str) -> Vec<Slide> {
     let pages = parse_outline_pages(text);
     let total = pages.len();
     let design = theme_pages(scheme_id);
+    let mut section_no = 0usize;
     pages
         .into_iter()
         .enumerate()
-        .map(|(i, p)| md_page_to_slide(&p, i, total, &design))
+        .map(|(i, p)| md_page_to_slide(&p, i, total, &mut section_no, &design))
         .collect()
 }
 
@@ -1861,32 +1870,95 @@ fn est_text_w(s: &str, size: f32) -> f32 {
     (n * size * 1.05).max(size * 2.0)
 }
 
-fn md_page_to_slide(p: &MdPage, i: usize, total: usize, design: &DesignPages) -> Slide {
+fn md_page_to_slide(p: &MdPage, i: usize, total: usize, section_no: &mut usize, design: &DesignPages) -> Slide {
     let id = format!("s{}", i + 1);
     let first = i == 0;
     let last = i + 1 == total;
-    // 版式判定：首页 `#` → 封面；末页 THANKS（或末页 `#`）→ 尾页；其余内容页
-    let layout = if first && p.level == 1 {
-        "title"
-    } else if last && (is_closing_title(&p.title) || (p.level == 1 && total > 1)) {
-        "closing"
-    } else {
-        "content"
+    // 版式判定：
+    //   · 首页 `#`  → 封面（title / cover）
+    //   · 末页 THANKS（或末页 `#`）→ 尾页（closing / thanks）
+    //   · `##`      → **章节页**（content / section）：大号序号 + 章节标题 + tag
+    //   · `###` 及更深 → **章节下的独立 Slide**（content / content）
+    if first && p.level == 1 {
+        return cover_slide(&id, p, "h1", design.cover.as_ref());
+    }
+    if last && (is_closing_title(&p.title) || (p.level == 1 && total > 1)) {
+        return closing_slide(&id, p, "h1", design.closing.as_ref());
+    }
+    if p.level == 2 {
+        *section_no += 1;
+        return section_slide(&id, p, *section_no, design.section.as_ref());
+    }
+    // 内容页（`###` 起的独立 Slide）：要点与段落按原顺序拼成正文（列表标记去掉）
+    let body: Vec<String> = p
+        .order
+        .iter()
+        .filter(|(k, _)| *k != '`')
+        .map(|(_, s)| s.clone())
+        .collect();
+    make_slide_n("content", &id, &p.title, &body.join("\n"), "h2")
+}
+
+/// 章节页（对照 `bench/build/reference.hppt.json` 的 `s2`）：
+/// 大号序号（`01`，accent）→ 章节标题（h2）→ 可选 `> 导语` → tag 行（章节里的 `- 标签`）
+fn section_slide(id: &str, p: &MdPage, no: usize, spec: Option<&PageSpec>) -> Slide {
+    let margin = spec.and_then(|s| s.margin).unwrap_or(60.0);
+    let width = CANVAS_W - margin * 2.0;
+    let mut y = spec.and_then(|s| s.top).unwrap_or(251.0);
+    let mut els: Vec<Element> = Vec::new();
+    let mut n = 0usize;
+    let mut push_text = |els: &mut Vec<Element>, text: &str, frame: Frame, size: f32, weight: u32, color: &str, align: &str, classes: Vec<String>| {
+        n += 1;
+        els.push(text_element(&format!("{id}-e{n}"), text, frame, size, weight, color, align, classes));
     };
-    let heading = format!("h{}", p.level);
-    match layout {
-        "title" => cover_slide(&id, p, &heading, design.cover.as_ref()),
-        "closing" => closing_slide(&id, p, &heading, design.closing.as_ref()),
-        _ => {
-            // 内容页：要点与段落按原顺序拼成正文（列表标记去掉）
-            let body: Vec<String> = p
-                .order
-                .iter()
-                .filter(|(k, _)| *k != '`')
-                .map(|(_, s)| s.clone())
-                .collect();
-            make_slide_n("content", &id, &p.title, &body.join("\n"), &heading)
+
+    // 大号序号：01 / 02 …
+    let (nsize, nweight, ncolor, nalign, nh) =
+        ts(spec.and_then(|s| s.num.as_ref()), 115.0, 800, "var(--accent)", "left", 115.0);
+    let num_text = format!("{no:02}");
+    let ngap = spec.and_then(|s| s.num.as_ref()).and_then(|x| x.gap).unwrap_or(4.0);
+    push_text(&mut els, &num_text, Frame { x: margin, y, w: width, h: nh, rot: 0.0 }, nsize, nweight, &ncolor, &nalign, Vec::new());
+    y += nh + ngap;
+
+    // 章节标题（纯色 h2，不套渐变 —— 主标题才有渐变）
+    let (tsize, tweight, tcolor, talign, th) =
+        ts(spec.and_then(|s| s.title.as_ref()), 40.0, 800, "var(--fg)", "left", 48.0);
+    let tgap = spec.and_then(|s| s.title.as_ref()).and_then(|x| x.gap).unwrap_or(12.0);
+    push_text(&mut els, &p.title, Frame { x: margin, y, w: width, h: th, rot: 0.0 }, tsize, tweight, &tcolor, &talign, vec!["h2".to_string()]);
+    y += th + tgap;
+
+    if let Some(l) = &p.lead {
+        let (size, weight, color, align, h) =
+            ts(spec.and_then(|s| s.lead.as_ref()), 17.0, 400, "var(--fg)", "left", 30.0);
+        let gap = spec.and_then(|s| s.lead.as_ref()).and_then(|x| x.gap).unwrap_or(8.0);
+        push_text(&mut els, l, Frame { x: margin, y, w: width, h, rot: 0.0 }, size, weight, &color, &align, Vec::new());
+        y += h + gap;
+    }
+
+    // tag 行：章节里的列表项（最多 `tag.max`，缺省 3）
+    let tag_max = spec.and_then(|s| s.tag.as_ref()).and_then(|x| x.max).unwrap_or(3);
+    let tags: Vec<&String> = p.bullets.iter().take(tag_max).collect();
+    if !tags.is_empty() {
+        let (size, weight, color, align, h) =
+            ts(spec.and_then(|s| s.tag.as_ref()), 13.0, 400, "var(--muted)", "center", 28.0);
+        let gap = spec.and_then(|s| s.tag.as_ref()).and_then(|x| x.gap).unwrap_or(12.0);
+        y += gap;
+        let mut x = margin;
+        for tg in tags {
+            let w = est_text_w(tg, size);
+            push_text(&mut els, tg, Frame { x, y, w, h, rot: 0.0 }, size, weight, &color, &align, Vec::new());
+            x += w + 10.0;
         }
+    }
+    Slide {
+        id: id.to_string(),
+        layout: "content".into(),
+        name: p.title.clone(),
+        notes: String::new(),
+        kind: "section".into(),
+        elements: els,
+        step_mode: String::new(),
+        spotlight: false,
     }
 }
 
@@ -2167,7 +2239,9 @@ pub fn outline_from_deck(deck: &Deck) -> String {
         let last = i + 1 == total;
         let closing = slide.layout == "closing" || (last && is_closing_title(&name));
         let cover = slide.layout == "title" && !closing;
+        let section = !cover && !closing && (slide.kind == "section" || slide.layout == "section");
 
+        // 层级：封面/尾页 = `#`（主标题）· 章节页 = `##` · 章节下的独立 Slide = `###`
         if cover || closing {
             out.push_str(&format!("# {name}\n\n"));
             let parts = text_parts(slide);
@@ -2190,25 +2264,19 @@ pub fn outline_from_deck(deck: &Deck) -> String {
             }
             continue;
         }
-
-        // 内容页：`#` 数量跟着标题类（h1/h2/h3）
-        let level = slide
-            .elements
-            .iter()
-            .find_map(|el| match &el.props {
-                Props::Text { .. } => el
-                    .classes
-                    .iter()
-                    .find_map(|c| match c.as_str() {
-                        "h1" => Some(1usize),
-                        "h2" => Some(2),
-                        "h3" => Some(3),
-                        _ => None,
-                    }),
-                _ => None,
-            })
-            .unwrap_or(2);
-        out.push_str(&format!("{} {name}\n\n", "#".repeat(level)));
+        if section {
+            out.push_str(&format!("## {name}\n\n"));
+            let parts = text_parts(slide);
+            if let Some(l) = &parts.lead {
+                out.push_str(&format!("> {l}\n\n"));
+            }
+            for tg in &parts.tags {
+                out.push_str(&format!("- {tg}\n"));
+            }
+            out.push('\n');
+            continue;
+        }
+        out.push_str(&format!("### {name}\n\n"));
         let mut any = false;
         for el in &slide.elements {
             if let Props::Text { text, .. } = &el.props {
@@ -2251,6 +2319,10 @@ fn text_parts(slide: &Slide) -> TextParts {
             continue;
         }
         let has = |name: &str| el.classes.iter().any(|c| c == name);
+        // 章节页的大号序号（`01` / `02` …）：纯数字 + 超大字号 → 既不是页标题也不是 tag
+        if *size >= 80.0 && text.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
         if has("h1") || has("h2") || has("h3") || *size >= 40.0 {
             continue; // 大标题 = 页标题，已写在 `# …` 上
         }
@@ -2882,15 +2954,21 @@ mod tests {
         assert!(errs.contains("h1/h2/h3/h4/h5"), "{errs}");
         assert!(errs.contains("不在白名单"), "{errs}");
 
-        // markdown 层级 → h1/h2/h3
-        let md = "# 封面\n- 副标题\n\n## 第一页\n- 要点\n\n### 小节页\n- 要点\n";
+        // markdown 层级 → 版式 + 标题类：`#` 主标题(h1)、`##` 章节页、`###` 章节下独立 Slide（都挂 h2）
+        let md = "# 封面\n- 副标题\n\n## 第一章\n- 标签\n\n### 第一页\n- 要点\n\n### 第二页\n- 要点\n";
         let slides = slides_from_markdown(md);
-        let cls = |i: usize| slides[i].elements[0].classes.clone();
+        assert_eq!(slides.len(), 4);
         // 封面（dark 主题 titleStyle=grad）→ h1 + 内置渐变类 h1-grad
-        assert_eq!(cls(0), vec!["h1".to_string(), "h1-grad".to_string()]);
-        assert_eq!(cls(1), vec!["h2".to_string()]);
-        assert_eq!(cls(2), vec!["h3".to_string()]);
-        // 纯色标题的主题（jbf-blue / light）→ 只挂 h1，不加渐变类
+        assert_eq!(slides[0].elements[0].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
+        // 章节页：大号序号（无标题类）→ 章节标题 h2
+        assert_eq!(slides[1].kind, "section");
+        assert!(slides[1].elements[0].classes.is_empty(), "序号不挂标题类");
+        assert_eq!(slides[1].elements[1].classes, vec!["h2".to_string()], "章节标题挂 h2");
+        assert_eq!(slides[1].text_nth(1), "第一章", "序号之后的第 2 个文本是章节标题");
+        // 独立 Slide：标题同样 h2（纯色）
+        assert_eq!(slides[2].kind, "content");
+        assert_eq!(slides[2].elements[0].classes, vec!["h2".to_string()]);
+        // 纯色标题的主题（jbf-blue / light）→ 封面只挂 h1，不加渐变类
         let solid = slides_from_markdown_with(md, "jbf-blue");
         assert_eq!(solid[0].elements[0].classes, vec!["h1".to_string()]);
         // 生成的工程能通过校验（h1–h5 不用先在 deck.styles 里定义）
@@ -2974,11 +3052,13 @@ mod tests {
     #[test]
     fn outline_template_is_valid_and_countable() {
         let tpl = outline_template();
-        // 模板本身就能导出 3 页
-        assert_eq!(outline_heading_count(tpl), 4, "封面 + 2 内容页 + 尾页");
-        assert_eq!(slides_from_markdown(tpl).len(), 4);
+        // 模板本身就能导出 7 页：封面 + 2 章节页 + 3 独立 Slide + 尾页
+        assert_eq!(outline_heading_count(tpl), 7);
+        assert_eq!(slides_from_markdown(tpl).len(), 7);
         assert_eq!(slides_from_markdown(tpl)[0].layout, "title", "首页 = 封面");
-        assert_eq!(slides_from_markdown(tpl)[3].layout, "closing", "末页 = 尾页");
+        assert_eq!(slides_from_markdown(tpl)[1].kind, "section", "`##` = 章节页");
+        assert_eq!(slides_from_markdown(tpl)[2].kind, "content", "`###` = 独立 Slide");
+        assert_eq!(slides_from_markdown(tpl)[6].layout, "closing", "末页 = 尾页");
         assert_eq!(outline_first_title(tpl).as_deref(), Some("未命名演示"));
         // 没有标题 / 标题没空格 → 不算
         assert_eq!(outline_heading_count("就是一段话\n#没有空格"), 0);
@@ -2991,12 +3071,12 @@ mod tests {
 
     #[test]
     fn markdown_cover_and_closing_match_reference() {
-        // 对照 bench/build/reference.hppt.json 的首页 / 尾页写法
+        // 对照 bench/build/reference.hppt.json 的首页 / 章节页 / 尾页写法
         let md = "# Pi Agent 介绍\n\n`技术分享 · 2026`\n\n> 极简、可扩展的终端 AI 编程智能体\n\n\
-- 技术分享\n- 大数据事业部\n- 2026-11-04\n\n## 第一页标题\n\n- 要点一\n- 要点二\n\n\
-# THANKS\n\n> 感谢观看\n";
+- 技术分享\n- 大数据事业部\n- 2026-11-04\n\n\n## 第一章：背景\n\n> 这一章讲什么\n\n- 标签一\n\n\n\
+### 第一页标题\n\n- 要点一\n- 要点二\n\n\n# THANKS\n\n> 感谢观看\n";
         let slides = slides_from_markdown(md);
-        assert_eq!(slides.len(), 3);
+        assert_eq!(slides.len(), 4, "封面 + 章节页 + 独立 Slide + 尾页");
 
         // ① 首页 = 封面版式（title/cover），元素依次是 badge / 标题 / 副标 / 3 个 tag
         let cover = &slides[0];
@@ -3049,14 +3129,31 @@ mod tests {
         assert!(cover.elements.iter().all(|e| e.frame.y + e.frame.h <= 720.0));
         assert!(cover.elements.iter().all(|e| e.frame.h > 0.0 && e.frame.w > 0.0));
 
-        // ② 中间页仍是内容页（标题类跟着 `##` → h2，要点去掉 `- `）
-        assert_eq!(slides[1].layout, "content");
-        assert_eq!(slides[1].text_nth(0), "第一页标题");
-        assert_eq!(slides[1].text_nth(1), "要点一\n要点二");
-        assert_eq!(slides[1].elements[0].classes, vec!["h2".to_string()]);
+        // ② 章节页（`##`）：大号序号 01 → 章节标题 h2 → 导语 → tag
+        let sec = &slides[1];
+        assert_eq!((sec.layout.as_str(), sec.kind.as_str()), ("content", "section"));
+        assert_eq!(sec.text_nth(0), "01");
+        assert_eq!(sec.text_nth(1), "第一章：背景");
+        assert_eq!(sec.text_nth(2), "这一章讲什么");
+        assert_eq!(sec.text_nth(3), "标签一");
+        assert_eq!(sec.elements[1].classes, vec!["h2".to_string()], "章节标题纯色 h2");
+        match &sec.elements[0].props {
+            Props::Text { size, weight, color, .. } => {
+                assert_eq!((*size, *weight), (115.0, 800), "序号 115px/800");
+                assert_eq!(color, "var(--accent)");
+            }
+            _ => panic!("序号应是文本元素"),
+        }
 
-        // ③ 尾页 = closing/thanks：居中大标题 + 一行 muted 副标
-        let end = &slides[2];
+        // ③ 章节下的独立 Slide（`###`）：纯色 h2 标题 + 要点（去掉 `- `）
+        let page = &slides[2];
+        assert_eq!(page.kind, "content");
+        assert_eq!(page.text_nth(0), "第一页标题");
+        assert_eq!(page.text_nth(1), "要点一\n要点二");
+        assert_eq!(page.elements[0].classes, vec!["h2".to_string()]);
+
+        // ④ 尾页 = closing/thanks：居中大标题 + 一行 muted 副标
+        let end = &slides[3];
         assert_eq!(end.layout, "closing");
         assert_eq!(end.kind, "thanks");
         assert_eq!(end.elements.len(), 2);
@@ -3071,52 +3168,62 @@ mod tests {
             _ => panic!("副标应是文本元素"),
         }
 
-        // ③ᵇ 换成纯色标题的主题：不挂 h1-grad，页边距跟主题（jbf-blue margin=60）
+        // ④ᵇ 换成纯色标题的主题：封面不挂 h1-grad，页边距跟主题（jbf-blue margin=60）
         let jb = slides_from_markdown_with(md, "jbf-blue");
         assert_eq!(jb[0].elements[1].classes, vec!["h1".to_string()], "jbf-blue 是纯色标题");
         assert_eq!(jb[0].elements[0].frame.x, 60.0, "jbf-blue 的 margin=60");
-        assert_eq!(jb[2].elements[0].classes, vec!["h1".to_string()], "尾页同样跟随 titleStyle");
+        assert_eq!(jb[1].elements[0].frame.x, 60.0, "章节页也跟主题 margin");
+        assert_eq!(jb[1].kind, "section", "章节页在任何主题下都是 section");
         let dk2 = slides_from_markdown_with(md, "jbf-dark");
         assert_eq!(dk2[0].elements[1].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
         assert_eq!(dk2[0].elements[0].frame.x, 60.0);
-        assert_eq!(dk2[2].elements[0].classes, vec!["h1".to_string(), "h1-grad".to_string()]);
 
-        // ④ 没写 `> 感谢观看` 时给默认副标；整份 deck 仍然通过校验
-        let bare = slides_from_markdown("# A\n\n## B\n\n- x\n\n# 谢谢\n");
+        // ⑤ 没写 `> 感谢观看` 时给默认副标；整份 deck 仍然通过校验
+        let bare = slides_from_markdown("# A\n\n## 章节\n\n### 页\n\n- x\n\n# 谢谢\n");
         assert_eq!(bare.last().unwrap().layout, "closing");
         assert_eq!(bare.last().unwrap().text_nth(1), "感谢观看");
         let mut d = new_deck();
         d.slides = slides;
         assert_eq!(validate(&d), Vec::<String>::new(), "转换结果应过校验");
 
-        // ⑤ 反推概要要还原同一套约定（→ 再解析回来版式与文本一致）
+        // ⑥ 反推概要要还原同一套约定（→ 再解析回来版式与文本一致）
         let back = outline_from_deck(&d);
         assert!(back.starts_with("# Pi Agent 介绍"), "{back}");
         assert!(back.contains("`技术分享 · 2026`"), "badge 应写成反引号：{back}");
         assert!(back.contains("> 极简、可扩展的终端 AI 编程智能体"), "副标应写成 `> `：{back}");
         assert!(back.contains("- 2026-11-04"), "tag 应写成列表项：{back}");
+        assert!(back.contains("## 第一章：背景"), "章节页写成 `##`：{back}");
+        assert!(back.contains("### 第一页标题"), "独立 Slide 写成 `###`：{back}");
         assert!(back.contains("# THANKS\n\n> 感谢观看"), "尾页：{back}");
         let again = slides_from_markdown(&back);
-        assert_eq!(again.len(), 3);
+        assert_eq!(again.len(), 4);
         assert_eq!(again[0].layout, "title");
-        assert_eq!(again[2].layout, "closing");
+        assert_eq!(again[1].kind, "section", "反推后的章节页仍是 section：{back}");
+        assert_eq!(again[3].layout, "closing");
         assert_eq!(again[0].text_nth(1), "Pi Agent 介绍");
-        assert_eq!(again[2].text_nth(1), "感谢观看");
+        assert_eq!(again[3].text_nth(1), "感谢观看");
     }
+
 
     #[test]
     fn markdown_import_splits_by_heading() {
-        // 内容页（`##` 起头）按标题切页；首页 `#` 是封面，另由 cover/closing 单测覆盖
-        let md = "## 第一章\n\n正文 A\n第二行\n\n## 第二章\n- 内容 B\n### 小节 C\n";
+        // `##` = 章节页、`###` = 章节下的独立 Slide；`####` 不开页
+        let md = "## 第一章\n\n> 导语\n\n- 标签 A\n\n### 第一页\n\n正文 A\n第二行\n\n### 第二页\n- 要点 B\n#### 页内小节\n";
         let slides = slides_from_markdown(md);
         assert_eq!(slides.len(), 3);
-        assert_eq!(slides[0].layout, "content");
-        assert_eq!(slides[0].text_nth(0), "第一章");
-        assert_eq!(slides[0].text_nth(1), "正文 A\n第二行");
-        assert_eq!(slides[1].text_nth(0), "第二章");
-        assert_eq!(slides[1].text_nth(1), "内容 B", "列表标记应被去掉");
-        assert_eq!(slides[2].text_nth(0), "小节 C");
-        assert_eq!(slides[2].text_nth(1), "");
+        // 章节页：序号 01 + 标题 + 导语 + tag
+        let sec = &slides[0];
+        assert_eq!((sec.layout.as_str(), sec.kind.as_str()), ("content", "section"));
+        assert_eq!(sec.text_nth(0), "01");
+        assert_eq!(sec.text_nth(1), "第一章");
+        assert_eq!(sec.text_nth(2), "导语");
+        assert_eq!(sec.text_nth(3), "标签 A");
+        // 独立 Slide：标题 + 正文（要点与段落按原顺序、去掉列表标记）
+        assert_eq!(slides[1].kind, "content");
+        assert_eq!(slides[1].text_nth(0), "第一页");
+        assert_eq!(slides[1].text_nth(1), "正文 A\n第二行");
+        assert_eq!(slides[2].text_nth(0), "第二页");
+        assert_eq!(slides[2].text_nth(1), "要点 B\n#### 页内小节", "`####` 不开页，留在正文里");
         // 没标题 → 空
         assert!(slides_from_markdown("就是一段话\n没有标题").is_empty());
         // 每页都能过校验
@@ -3129,8 +3236,8 @@ mod tests {
     fn outline_stats_counts_and_warns() {
         let tpl = outline_template();
         let st = outline_stats(tpl);
-        assert_eq!(st.pages, 4, "模板 4 页：封面 + 2 内容页 + 尾页");
-        assert_eq!(st.bullets, 6, "模板 6 条要点（2 个 tag + 4 条正文要点）");
+        assert_eq!(st.pages, 7, "模板 7 页：封面 + 2 章节页 + 3 独立 Slide + 尾页");
+        assert_eq!(st.bullets, 10, "模板 10 条要点（tag 6 条 + 正文要点 4 条）");
         assert!(st.warnings.is_empty(), "模板无告警：{:?}", st.warnings);
 
         // `##标题` 缺空格 → 不开页 + 告警
@@ -3156,9 +3263,9 @@ mod tests {
         for (a, b) in d.slides.iter().zip(back.iter()) {
             assert_eq!(a.short_title_max(40), b.short_title_max(40), "标题应一致：\n{md}");
         }
-        // 首页是封面 → `# 标题`；其余页是 `## 标题`
+        // 首页是封面 → `# 标题`；章节页 `##`；独立 Slide `###`
         assert!(md.starts_with("# "), "首页应是 `# 标题`（封面）：\n{md}");
-        assert!(md.contains("\n## "), "内容页应是 `## 标题`：\n{md}");
+        assert!(md.contains("\n### "), "独立 Slide 应是 `### 标题`：\n{md}");
     }
 
     #[test]

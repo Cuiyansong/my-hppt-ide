@@ -5,7 +5,7 @@
     "base.dark / base.light 必须给全这两组 key（dark 是 `:root` 的默认盘，light 是 html[data-theme=\"light\"] 的默认盘）。",
     "schemes 是额外方案（键名 = 方案 id），只写要覆盖的键；deck 的 theme.schemes 写同名 id 可覆盖内置方案。",
     "deck 里的 theme.colors / theme.light / theme.vars 永远优先于这里的 base 值。",
-    "design.spec.pages = 首页（封面）/ 尾页规范：titleStyle(grad|solid) 决定主标题是否挂内置渐变类 h1-grad；margin/top/各元素 size·weight·color·align·h·gap 是 Markdown 概要 → 幻灯片时首页/尾页的排版来源。"
+    "design.spec.pages = 首页（封面）/ 章节页 / 尾页规范：titleStyle(grad|solid) 决定主标题（封面与尾页的 `#`）是否挂内置渐变类 h1-grad；margin/top/各元素 size·weight·color·align·h·gap 是 Markdown 概要 → 幻灯片时对应页的排版来源。层级约定：# 主标题（封面/尾页）、## 章节页（大号序号 num + 标题 + tag）、### 章节下的独立 Slide。"
   ],
   "version": 2,
   "base": {
@@ -161,6 +161,43 @@
                 "align": "center",
                 "h": 30,
                 "text": "感谢观看"
+              }
+            },
+            "section": {
+              "margin": 64,
+              "top": 251,
+              "num": {
+                "size": 115,
+                "weight": 800,
+                "color": "var(--accent)",
+                "align": "left",
+                "h": 115,
+                "gap": 4
+              },
+              "title": {
+                "size": 40,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 48,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 8
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 12,
+                "max": 3
               }
             }
           }
@@ -318,6 +355,43 @@
                 "align": "center",
                 "h": 30,
                 "text": "感谢观看"
+              }
+            },
+            "section": {
+              "margin": 64,
+              "top": 247,
+              "num": {
+                "size": 115,
+                "weight": 800,
+                "color": "var(--accent)",
+                "align": "left",
+                "h": 115,
+                "gap": 4
+              },
+              "title": {
+                "size": 40,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 48,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 8
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 12,
+                "max": 3
               }
             }
           }
@@ -520,6 +594,43 @@
                 "h": 30,
                 "text": "感谢观看"
               }
+            },
+            "section": {
+              "margin": 60,
+              "top": 251,
+              "num": {
+                "size": 115,
+                "weight": 800,
+                "color": "var(--accent)",
+                "align": "left",
+                "h": 115,
+                "gap": 4
+              },
+              "title": {
+                "size": 40,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 48,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 8
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 12,
+                "max": 3
+              }
             }
           }
         }
@@ -695,6 +806,43 @@
                 "align": "center",
                 "h": 30,
                 "text": "感谢观看"
+              }
+            },
+            "section": {
+              "margin": 60,
+              "top": 251,
+              "num": {
+                "size": 115,
+                "weight": 800,
+                "color": "var(--accent)",
+                "align": "left",
+                "h": 115,
+                "gap": 4
+              },
+              "title": {
+                "size": 40,
+                "weight": 800,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 48,
+                "gap": 12
+              },
+              "lead": {
+                "size": 17,
+                "weight": 400,
+                "color": "var(--fg)",
+                "align": "left",
+                "h": 30,
+                "gap": 8
+              },
+              "tag": {
+                "size": 13,
+                "weight": 400,
+                "color": "var(--muted)",
+                "align": "center",
+                "h": 28,
+                "gap": 12,
+                "max": 3
               }
             }
           }
