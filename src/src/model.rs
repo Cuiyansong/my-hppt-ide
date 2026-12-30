@@ -267,7 +267,7 @@ pub fn builtin_styles() -> std::collections::BTreeMap<String, StyleMap> {
     let mut grad = StyleMap::new();
     grad.insert(
         "background".to_string(),
-        "linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet))".to_string(),
+        "linear-gradient(90deg, var(--fg), var(--accent) 45%, var(--violet))".to_string(),
     );
     grad.insert("background-clip".to_string(), "text".to_string());
     grad.insert("color".to_string(), "transparent".to_string());
@@ -582,6 +582,81 @@ impl DesignColor {
     }
 }
 
+/// 动效（主题档）：光源斜扫 + 文字渐变流动 + 呼吸；颜色一律写 `var(--x)`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesignMotion {
+    /// 这套主题是否默认开动效（缺省 true）；deck 级总开关是 `theme.motion`
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    /// 缓动（`ease-in-out` / `linear` …）
+    #[serde(default)]
+    pub ease: String,
+    /// 整页光源缓慢斜扫（落在 `.slide::before`，不碰元素）
+    #[serde(default)]
+    pub glow: Option<MotionGlow>,
+    /// 文字渐变流动（内置类 `m-shimmer`）
+    #[serde(default)]
+    pub shimmer: Option<MotionCycle>,
+    /// 呼吸（内置类 `m-breathe`）
+    #[serde(default)]
+    pub breathe: Option<MotionBreathe>,
+    /// 启用的闸门（文档化）：prefers-reduced-motion / print / offSlide / editing
+    #[serde(default)]
+    pub gates: Vec<String>,
+}
+
+impl Default for DesignMotion {
+    fn default() -> Self {
+        Self { enabled: true, ease: "ease-in-out".into(), glow: None, shimmer: None, breathe: None, gates: Vec::new() }
+    }
+}
+
+/// 光源斜扫：`from(x%,y%) → to(x%,y%)` 是相对光斑自身大小的位移
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionGlow {
+    /// 光影落在哪：`text`（默认，只让**文字**颜色被光带扫过）| `background`（整页背景光斑）
+    #[serde(default)]
+    pub target: String,
+    /// 兜底时长（秒）：封面标题宽度未知时用；有宽度时按 `speed` 算（宽度 / 速度）
+    pub dur: f32,
+    /// 光带速度（px/秒，按封面标题框宽计）→ `dur = 宽度 / speed`（越宽越慢，速度不变）
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default, rename = "fromX")]
+    pub from_x: f32,
+    #[serde(default, rename = "fromY")]
+    pub from_y: f32,
+    #[serde(default, rename = "toX")]
+    pub to_x: f32,
+    #[serde(default, rename = "toY")]
+    pub to_y: f32,
+    /// 光斑模糊半径（px）
+    #[serde(default)]
+    pub blur: f32,
+    /// 光斑不透明度（0–1）
+    #[serde(default)]
+    pub opacity: f32,
+    /// 光斑颜色：必须写 `var(--x)`
+    #[serde(default)]
+    pub color: String,
+}
+
+/// 周期动画（shimmer）：`dur` 秒一轮；`size` 是 `background-size` 横向百分比（0 = 关掉）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionCycle {
+    pub dur: f32,
+    #[serde(default)]
+    pub size: Option<f32>,
+}
+
+/// 呼吸动画：`opacity` 在 `min` 与 1 之间往返
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotionBreathe {
+    pub dur: f32,
+    #[serde(default)]
+    pub min: Option<f32>,
+}
+
 /// PPT 设计规范：画布 / 字号梯度 / 圆角 / 阴影 / 间距 / 禁用项
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DesignRules {
@@ -605,6 +680,9 @@ pub struct DesignRules {
     /// 首页（封面）/ 尾页规范：`slides_from_markdown` 转换 Markdown 概要时按它排版
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<DesignPages>,
+    /// 动效（光源斜扫 / 文字渐变流动 / 呼吸）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<DesignMotion>,
 }
 
 /// 首页 / 尾页两套版式规范
@@ -684,6 +762,7 @@ impl DesignRules {
             && self.spacing.is_empty()
             && self.avoid.is_empty()
             && self.pages.is_none()
+            && self.motion.is_none()
     }
 }
 
@@ -730,6 +809,9 @@ pub struct Theme {
     /// 明亮主题覆盖（只写要改的键；缺省沿用 dark 值）。按 `T` 键或 `data-theme="light"` 生效
     #[serde(default, skip_serializing_if = "LightColors::is_empty")]
     pub light: LightColors,
+    /// **动效总开关（默认开）**：`false` → 导出件不发动效 CSS（`.slide::before` 光斑、`m-*` 类全没有）
+    #[serde(default = "d_true")]
+    pub motion: bool,
     /// 额外主题变量：名字（不带 `--`）→ 值，输出成 `--名字: 值;`
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vars: std::collections::BTreeMap<String, String>,
@@ -745,6 +827,10 @@ pub struct Theme {
     /// 标题默认排版（键 `h1`–`h5`；只写要改的键/属性，缺省用 `builtin_headings()`）
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub headings: std::collections::BTreeMap<String, StyleMap>,
+}
+
+fn d_true() -> bool {
+    true
 }
 
 fn d_theme_mode() -> String {
@@ -1030,6 +1116,7 @@ impl Default for Theme {
             colors: Colors::default(),
             fonts: Fonts::default(),
             light: LightColors::default(),
+            motion: true,
             vars: std::collections::BTreeMap::new(),
             mode: d_theme_mode(),
             remember: true,
@@ -1590,6 +1677,16 @@ impl Deck {
             styles: overlay.map(|o| o.styles.clone()).unwrap_or_default(),
             fonts: SchemeFonts::default(),
         })
+    }
+
+    /// 某方案该不该播动效：`theme.motion`（deck 总开关）&& 主题的 `design.motion.enabled`
+    pub fn motion_on(&self, scheme_id: &str) -> bool {
+        if !self.theme.motion {
+            return false;
+        }
+        self.scheme(scheme_id)
+            .map(|s| s.design.spec.motion.map(|m| m.enabled).unwrap_or(true))
+            .unwrap_or(true)
     }
 
     /// 方案 id 是否可用
@@ -3357,6 +3454,77 @@ mod tests {
         for k in THEME_VAR_KEYS {
             assert!(dk.vars.contains_key(k), "dark 方案缺变量 {k}");
         }
+    }
+
+    #[test]
+    fn motion_specs_present_and_dark_sweeps_left_to_right() {
+        let d = new_deck();
+        for id in ["dark", "light", "jbf-blue", "jbf-dark"] {
+            let sch = d.scheme(id).unwrap();
+            let m = sch.design.spec.motion.clone().unwrap_or_else(|| panic!("{id}: 缺 design.spec.motion"));
+            assert!(m.enabled, "{id}: 默认应开启动效");
+            assert!(!m.ease.is_empty(), "{id}: 缺 ease");
+            assert_eq!(m.gates.len(), 4, "{id}: 四条闸门（reduce/print/offSlide/editing）");
+            let g = m.glow.unwrap_or_else(|| panic!("{id}: 缺 glow"));
+            assert!((4.0..=60.0).contains(&g.dur), "{id}: glow.dur 应在 4–60s（要缓慢）：{}", g.dur);
+            assert!(g.color.starts_with("var(--"), "{id}: glow.color 必须走主题变量：{}", g.color);
+            assert!(g.opacity > 0.0 && g.opacity <= 1.0, "{id}: opacity 越界 {}", g.opacity);
+            assert!(g.blur >= 0.0 && g.blur <= 120.0, "{id}: blur 越界 {}", g.blur);
+            let sp = g.speed.unwrap_or(0.0);
+            assert!((10.0..=200.0).contains(&sp), "{id}: glow.speed 应是合理的 px/秒：{}", sp);
+            assert!(g.from_x < g.to_x, "{id}: 应该从左往右扫：{} → {}", g.from_x, g.to_x);
+        }
+        // dark：光源从**左中**缓慢移到**右中**（垂直不动，贴着画面中线扫）
+        let dark = d.scheme("dark").unwrap().design.spec.motion.unwrap().glow.unwrap();
+        assert!(dark.from_x <= -20.0, "起点在左侧外：{}", dark.from_x);
+        assert!(dark.to_x >= 60.0, "终点到右侧：{}", dark.to_x);
+        assert!(
+            (dark.from_y - dark.to_y).abs() < 0.01,
+            "左中 → 右中：两端 y 必须相同（{} vs {}）",
+            dark.from_y,
+            dark.to_y
+        );
+        // 光斑层高 80%、translateY 10% → 光斑中心 ≈ 画面 50%（中线）
+        let center = 0.0 + 0.80 * (dark.from_y / 100.0) + 0.80 / 2.0;
+        assert!((center - 0.5).abs() < 0.05, "光斑中心应落在画面中线，实际 {center}");
+        assert!(dark.dur >= 10.0, "要缓慢（>=10s）：{}", dark.dur);
+    }
+
+    #[test]
+    fn motion_switch_defaults_on_and_can_be_turned_off() {
+        let mut d = new_deck();
+        assert!(d.theme.motion, "theme.motion 默认开");
+        assert!(d.motion_on("dark") && d.motion_on("light") && d.motion_on("jbf-blue") && d.motion_on("jbf-dark"));
+        // deck 级总开关：false → 所有方案都不动
+        d.theme.motion = false;
+        assert!(!d.motion_on("dark") && !d.motion_on("jbf-dark"));
+        // 写进 JSON 能存能读（theme.motion 进 schema）
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(json.contains("\"motion\":false"), "{json}");
+        let back: Deck = serde_json::from_str(&json).unwrap();
+        assert!(!back.theme.motion);
+        // 老 deck 没有这个字段 → 落到 true（默认开）
+        let old = r#"{"theme":{"mode":"dark"}}"#;
+        let old: Deck = serde_json::from_str(old).unwrap();
+        assert!(old.theme.motion, "缺字段应默认 true");
+        // 主题级 enabled=false → 该方案不动，其它照旧
+        let mut d2 = new_deck();
+        d2.theme.schemes.insert(
+            "quiet".into(),
+            Scheme {
+                label: "静默".into(),
+                design: crate::model::DesignSpec {
+                    spec: crate::model::DesignRules {
+                        motion: Some(crate::model::DesignMotion { enabled: false, ..Default::default() }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Scheme::default()
+            },
+        );
+        assert!(!d2.motion_on("quiet"));
+        assert!(d2.motion_on("dark"));
     }
 
     #[test]

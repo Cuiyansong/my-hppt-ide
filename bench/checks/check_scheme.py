@@ -102,9 +102,22 @@ EXPECT = {
 }
 
 
+def static_deck() -> Path:
+    """复制一份并关掉动效（`theme.motion=false`）。
+
+    这两个检查比对的是**静态样式**（渐变尾段颜色 / 纯色标题覆盖）；封面标题的文字光带是
+    check_motion.py 的地盘，开着动效会把 background-size/position 改掉。
+    """
+    d = json.loads(DECK.read_text(encoding="utf-8"))
+    d.setdefault("theme", {})["motion"] = False
+    out = build("reference-static.hppt.json")
+    out.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
 def export() -> Path:
     out = export_html("reference.export.html")
-    r = subprocess.run([str(EXPORT_BIN), str(DECK), str(out)], capture_output=True, text=True)
+    r = subprocess.run([str(EXPORT_BIN), str(static_deck()), str(out)], capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip())
     return out

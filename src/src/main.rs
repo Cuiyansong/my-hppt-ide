@@ -1116,7 +1116,7 @@ impl App {
                 // 写成显式渐变（不能只删覆盖：内置方案如「科技蓝白」自带 h1-grad 覆盖）
                 let mut m = std::collections::BTreeMap::new();
                 for (k, v) in [
-                    ("background", "linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet))"),
+                    ("background", "linear-gradient(90deg, var(--fg), var(--accent) 45%, var(--violet))"),
                     ("background-clip", "text"),
                     ("-webkit-background-clip", "text"),
                     ("color", "transparent"),

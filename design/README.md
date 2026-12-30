@@ -20,6 +20,8 @@
 - [ppt-editor-feature-research.md](./requirements/ppt-editor-feature-research.md) — PPT 类编辑器功能调研与规划：9 个功能域、约 130 条能力、Phase 0–8 路线图。
 - [interactive-slides-gap.md](./requirements/interactive-slides-gap.md) — 参考交互式幻灯片文件的功能盘点、与现有实现的能力差距、schema 增补提案。
 - [assumption-validation.md](./requirements/assumption-validation.md) — 架构假设 A1–A4 的最小原型验证报告（结论：全部成立，A1 部分成立并推翻原生覆盖层设想）。
+- [background-motion-research.md](./requirements/background-motion-research.md) — 动态背景与流动光效调研：CSS-only（`@keyframes` + 伪元素）为首选、主题档 `design.motion` + 三个内置类、四条硬闸门（reduced-motion / 非当前页 / 打印 / 编辑态）、`getAnimations()` 冻结规则（已实测）。
+- [shape-drawing-research.md](./requirements/shape-drawing-research.md) — 图形绘制（形状/线条/图标）技术调研：CSS 形状 vs 内联 SVG vs data-URI vs canvas 的对比与结论（含安全白名单、交互、数据模型、分阶段与 7 条待验假设，A1/A2 已实测）。
 - [outline-mode-plan.md](./requirements/outline-mode-plan.md) — 「新建 PPT 概要」模式的实施计划与已确认决策（已实现的最小版本）。
 
 ### 设计（`designs/`）
@@ -31,6 +33,7 @@
 ### 实施清单（`plan/`）
 
 - [three-stage-flow-tasks.md](./plan/three-stage-flow-tasks.md) — 三阶段流程的 26 项任务清单（P0–P4，每期有门禁、验收命令、风险与回滚）。
+- [`[wip]llm-streaming-async-openai.md`](./plan/%5Bwip%5Dllm-streaming-async-openai.md) — 🚧 WIP：把 `call_model` 的 `curl` 换成 `async-openai`（专用 tokio runtime），加流式「思考过程」显示与 `reasoning_effort` / `extra_body` 配置（P0–P3 分工、验收与风险）。
 
 ## 相关
 

@@ -224,6 +224,11 @@
         "light": {
           "$ref": "#/$defs/LightColors"
         },
+        "motion": {
+          "type": "boolean",
+          "default": true,
+          "description": "动效总开关（默认开）。false → 导出件不发任何动效 CSS（.slide::before 光源斜扫、m-shimmer / m-breathe 内置类全没有）"
+        },
         "mode": {
           "type": "string",
           "enum": [

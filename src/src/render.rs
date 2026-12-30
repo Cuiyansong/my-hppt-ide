@@ -42,6 +42,7 @@ fn theme_css(deck: &Deck) -> String {
         + &palette_fallback_css(deck)
         + &light_css(deck)
         + &schemes_css(deck)
+        + &motion_css(deck)
 }
 
 /// 各「外观方案」的变量覆盖：`html[data-theme="<id>"]{--bg:…;--card:…}`
@@ -77,6 +78,200 @@ fn schemes_css(deck: &Deck) -> String {
             out.push_str(&format!("html[data-theme=\"{id}\"]{{{d}}}\n"));
         }
     }
+    out
+}
+
+/// 动效 CSS：**光源缓慢斜扫**（`.slide::before`，整页一层，不碰元素）+ 两个内置类
+/// （`m-shimmer` 文字渐变流动 / `m-breathe` 呼吸）+ 四条闸门。
+///
+/// - 参数全部来自主题的 `design.motion`（`themes.all.json`），写成 `--m-*` CSS 变量 +
+///   `html[data-theme="<id>"]{…}` 覆盖 → 换方案时速度/颜色/强度自动跟着变；
+/// - `deck.theme.motion = false`（或某主题 `design.motion.enabled = false`）时**一条都不发**；
+/// - 颜色只引用 `var(--glow-1)` / `var(--hl-bg)` 这类主题变量，绝不写死 hex。
+fn motion_css(deck: &Deck) -> String {
+    if !deck.theme.motion {
+        return String::new();
+    }
+    let num = |v: f32| format!("{}", n(v));
+    let mut out = String::new();
+    let mut any_text_glow = false;
+    let mut cover_title_styles: Vec<(String, String)> = Vec::new();
+    let mut any_bg_glow = false;
+    let mut any_anim = false;
+
+    // 每套主题的变量覆盖（含"这套不动"的显式关闭）
+    for (id, _label, _del) in deck.scheme_list() {
+        let Some(sch) = deck.scheme(&id) else { continue };
+        let Some(m) = &sch.design.spec.motion else { continue };
+        let mut d = String::new();
+        // 两级开关统一走 Deck::motion_on：deck 的 theme.motion && 主题的 enabled
+        if !deck.motion_on(&id) {
+            out.push_str(&format!("html[data-theme=\"{id}\"] .slide::before{{content:none;animation:none;}}\n"));
+            continue;
+        }
+        if !m.ease.is_empty() {
+            d.push_str(&format!("--m-ease:{};", m.ease));
+        }
+        if let Some(g) = &m.glow {
+            any_anim = true;
+            if g.target.eq_ignore_ascii_case("background") {
+                any_bg_glow = true;
+            } else {
+                any_text_glow = true;
+                // 这套主题的封面标题是渐变还是纯色（`design.spec.title.style` → 兜底 `pages.cover.titleStyle`）
+                let style = sch
+                    .design
+                    .spec
+                    .title
+                    .get("style")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        sch.design.spec.pages.as_ref().and_then(|p| p.cover.as_ref()).map(|c| c.title_style.clone())
+                    })
+                    .unwrap_or_default();
+                cover_title_styles.push((id.clone(), style));
+            }
+            d.push_str(&format!(
+                "--m-glow-dur:{dur}s;--m-glow-fx:{fx}%;--m-glow-fy:{fy}%;--m-glow-tx:{tx}%;--m-glow-ty:{ty}%;\
+                 --m-glow-blur:{blur}px;--m-glow-opacity:{op};--m-glow-c1:{color};",
+                dur = num(g.dur),
+                fx = num(g.from_x),
+                fy = num(g.from_y),
+                tx = num(g.to_x),
+                ty = num(g.to_y),
+                blur = num(g.blur),
+                op = num(g.opacity),
+                color = g.color,
+            ));
+        } else {
+            // 这套主题不配 glow → 光斑层直接不画（否则会留一个静止光斑）
+            out.push_str(&format!("html[data-theme=\"{id}\"] .slide::before{{content:none;}}\n"));
+        }
+        if let Some(sh) = &m.shimmer {
+            let size = sh.size.unwrap_or(260.0);
+            if size > 0.0 {
+                any_anim = true;
+                d.push_str(&format!("--m-shimmer-dur:{}s;--m-shimmer-size:{}%;", num(sh.dur), num(size)));
+            } else {
+                d.push_str("--m-shimmer-dur:0s;");
+            }
+        }
+        if let Some(br) = &m.breathe {
+            any_anim = true;
+            d.push_str(&format!(
+                "--m-breathe-dur:{}s;--m-breathe-min:{};",
+                num(br.dur),
+                num(br.min.unwrap_or(0.88))
+            ));
+        }
+        if !d.is_empty() {
+            out.push_str(&format!("html[data-theme=\"{id}\"]{{{d}}}\n"));
+        }
+    }
+    if !any_anim {
+        return out;
+    }
+
+    // ── 光影：按主题的 `glow.target` 分流 ──
+    //   text（默认）→ **只扫文字颜色**（背景不动）；background → 整页光斑（`.slide::before`）
+    if any_bg_glow {
+        out.push_str(
+            "@keyframes mGlowDiag{from{transform:translate3d(var(--m-glow-fx,-22%),var(--m-glow-fy,-26%),0)}\
+             to{transform:translate3d(var(--m-glow-tx,58%),var(--m-glow-ty,46%),0)}}\n",
+        );
+    }
+    if any_text_glow {
+        // **只给首页（封面）的标题**：`data-type="cover"` 那一页的 `.c-h1`；其它文字一律不动。
+        // 按主题的「封面标题样式」分流（纯色主题用光带；渐变主题让它自己的渐变流动）：
+        //   · solid 主题（light / jbf-blue）：不论有没有 h1-grad 类，都盖一层 currentColor+主题色光带；
+        //   · grad 主题（dark / jbf-dark）：h1-grad 标题只动它自己的渐变色（不重写 background-image），
+        //     没有 h1-grad 的普通纯色标题才加光带。
+        let band = "background-image:linear-gradient(90deg,currentColor 0%,currentColor 36%,\
+                    var(--m-glow-c1,var(--accent)) 50%,currentColor 64%,currentColor 100%);\
+                    background-size:300% 100%;-webkit-background-clip:text;background-clip:text;\
+                    -webkit-text-fill-color:transparent;\
+                    animation:mTextSweep var(--m-glow-dur,16s) linear infinite alternate;";
+        let flow = "background-size:300% 100%;animation:mTextSweep var(--m-glow-dur,16s) linear infinite alternate;";
+        // ⚠️ background-position 的百分比越大 → 背景图越往左偏（偏移 = (容器-图宽)×P），
+        // 所以「亮带从左扫到右」必须是 95% → 5%（递减）；写成 -150% → 250% 会变成从右往左
+        out.push_str("@keyframes mTextSweep{from{background-position:95% 0}to{background-position:5% 0}}\n");
+        // 首页（cover）与尾页（thanks）的标题都加；`alternate` → 左→右，再右→左，循环
+        for (id, style) in &cover_title_styles {
+            for page in ["cover", "thanks"] {
+                let sc = format!("html[data-theme=\"{id}\"] .slide.active[data-type=\"{page}\"]");
+                if style == "solid" {
+                    out.push_str(&format!("{sc} .c-h1 > .tx > span{{{band}}}\n"));
+                } else {
+                    out.push_str(&format!("{sc} .c-h1-grad > .tx > span{{{flow}}}\n"));
+                    out.push_str(&format!("{sc} .c-h1:not(.c-h1-grad) > .tx > span{{{band}}}\n"));
+                }
+            }
+        }
+    }
+    if any_bg_glow {
+        out.push_str(
+            "html .slide::before{content:\"\";position:absolute;left:0;top:0;width:70%;height:80%;\
+             background:radial-gradient(closest-side,var(--m-glow-c1,var(--accent)),transparent 72%);\
+             filter:blur(var(--m-glow-blur,36px));opacity:var(--m-glow-opacity,.9);pointer-events:none;\
+             transform:translate3d(var(--m-glow-fx,-22%),var(--m-glow-fy,-26%),0);\
+             animation:mGlowDiag var(--m-glow-dur,14s) var(--m-ease,ease-in-out) infinite alternate;will-change:transform;}\n",
+        );
+        // 只有配了 background 目标的主题才画光斑；text 目标的主题把光斑层关掉
+        out.push_str("html[data-theme=\"dark\"] .slide::before{content:none;}\n");
+        out.push_str("html[data-theme=\"light\"] .slide::before{content:none;}\n");
+        out.push_str("html[data-theme=\"jbf-blue\"] .slide::before{content:none;}\n");
+        out.push_str("html[data-theme=\"jbf-dark\"] .slide::before{content:none;}\n");
+    }
+
+    // ── 内置类 m-shimmer（文字渐变流动，h1-grad 那种背景裁剪文字） ──
+    out.push_str(
+        ".c-m-shimmer{background-size:var(--m-shimmer-size,260%) 100%;\
+         animation:mTextFlow var(--m-shimmer-dur,6s) linear infinite;}\n\
+         .c-m-shimmer > .tx > span{background-size:var(--m-shimmer-size,260%) 100%;\
+         animation:mTextFlow var(--m-shimmer-dur,6s) linear infinite;}\n\
+         @keyframes mTextFlow{from{background-position:200% 50%}to{background-position:0% 50%}}\n",
+    );
+    // ── 内置类 m-breathe（呼吸） ──
+    out.push_str(
+        ".c-m-breathe{animation:mBreathe var(--m-breathe-dur,6s) var(--m-ease,ease-in-out) infinite alternate;}\n\
+         @keyframes mBreathe{from{opacity:var(--m-breathe-min,.88)}to{opacity:1}}\n",
+    );
+
+    // ── 四条硬闸门：减少动效 / 打印 / 非当前页 / 编辑态 + 手动总开关 no-anim ──
+    // 每条选择器都要**逐个**加前缀：`html.editing a, b` 只给 a 加了前缀，b 会变成无条件命中（踩过）
+    const SELS: [&str; 11] = [
+        ".slide::before",
+        ".slide.active[data-type=\"cover\"] .c-h1 > .tx > span",
+        ".slide.active[data-type=\"cover\"] .c-h1:not(.c-h1-grad) > .tx > span",
+        ".slide.active[data-type=\"cover\"] .c-h1-grad > .tx > span",
+        ".slide.active[data-type=\"thanks\"] .c-h1 > .tx > span",
+        ".slide.active[data-type=\"thanks\"] .c-h1:not(.c-h1-grad) > .tx > span",
+        ".slide.active[data-type=\"thanks\"] .c-h1-grad > .tx > span",
+        ".c-m-shimmer",
+        ".c-m-shimmer > .tx > span",
+        ".c-m-breathe",
+        ".c-m-breathe",
+    ];
+    let scoped = |prefix: &str| -> String {
+        SELS.iter()
+            .map(|s| if prefix.is_empty() { (*s).to_string() } else { format!("{prefix} {s}") })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let all = scoped("");
+    // ① 非当前页暂停 ② 编辑态暂停 ③ 手动 no-anim ④ 减少动效 ⑤ 打印静态
+    out.push_str(&format!(
+        ".slide:not(.active)::before,.slide:not(.active) .c-m-shimmer,.slide:not(.active) .c-m-shimmer > .tx > span,\
+         .slide:not(.active) .c-m-breathe{{animation-play-state:paused!important;}}\n\
+         {editing}{{animation-play-state:paused!important;}}\n\
+         {noanim}{{animation:none!important;}}\n\
+         @media (prefers-reduced-motion: reduce){{{all}{{animation:none!important;}}}}\n\
+         @media print{{{all}{{animation:none!important;transition:none!important;}}}}\n",
+        editing = scoped("html.editing"),
+        noanim = scoped("html.no-anim"),
+        all = all,
+    ));
     out
 }
 
@@ -340,7 +535,30 @@ fn gradient_class_decls(map: &crate::model::StyleMap) -> (String, String) {
     (own, span)
 }
 
-fn element_div(el: &Element, fold_by: Option<(&str, bool)>) -> String {
+/// 这个元素是不是「封面标题」（挂 `h1` 或 `h1-grad` 的文本元素）
+fn is_cover_title_el(el: &Element) -> bool {
+    matches!(el.props, Props::Text { .. })
+        && el.classes.iter().any(|c| c == "h1" || c == "h1-grad")
+}
+
+/// 封面标题的文字光带时长：**速度固定（px/秒）、时长随宽度自适应** —— `dur = 标题框宽 / speed`（clamp 5–40s）。
+/// 主题没配 `speed` 时退回 `glow.dur`。
+fn cover_title_duration(deck: &Deck, slide: &Slide) -> Option<String> {
+    let sch = deck.scheme(&deck.default_scheme())?;
+    let g = sch.design.spec.motion.as_ref()?.glow.clone()?;
+    let w = slide
+        .elements
+        .iter()
+        .find(|e| is_cover_title_el(e))
+        .map(|e| e.frame.w)?;
+    let dur = match g.speed {
+        Some(sp) if sp > 1.0 => (w / sp).clamp(5.0, 40.0),
+        _ => g.dur,
+    };
+    Some(format!("{}s", n(dur)))
+}
+
+fn element_div(el: &Element, fold_by: Option<(&str, bool)>, extra_class: &str) -> String {
     let cls = css_class(&el.id);
     let (kind_class, kind_name, body) = match &el.props {
         // 文字内容包一层 <span>：`background-clip:text` 的渐变要画在**文字宽度**的盒子上，
@@ -365,7 +583,8 @@ fn element_div(el: &Element, fold_by: Option<(&str, bool)>) -> String {
         .classes
         .iter()
         .map(|c| format!(" c-{c}"))
-        .collect::<String>();
+        .collect::<String>()
+        + extra_class;
     let mut extra = String::new();
     if el.step > 0 {
         extra.push_str(&format!(" data-step=\"{}\"", el.step));
@@ -435,8 +654,19 @@ fn element_div(el: &Element, fold_by: Option<(&str, bool)>) -> String {
 /// 也就是：**props < 类 < 元素 style**；随便写的用户 CSS（`#user-css`）排最后，能压过全部。
 pub fn slide_html(deck: &Deck, slide: &Slide) -> String {
     let mut rules = String::new();
+    // 封面标题的文字光带：速度固定（px/s）、时长按「标题框宽」自适应 → 标题越宽越慢
+    // 首页（cover）与尾页（thanks）的标题都有文字光带 → 都按框宽算时长
+    let cover_dur = if matches!(slide.eff_type(), "cover" | "thanks") {
+        cover_title_duration(deck, slide)
+    } else {
+        None
+    };
     for el in &slide.elements {
-        rules.push_str(&format!(".e-{}{{{}}}", css_class(&el.id), props_decls(el)));
+        let extra = match &cover_dur {
+            Some(d) if is_cover_title_el(el) => format!("--m-glow-dur:{d};"),
+            _ => String::new(),
+        };
+        rules.push_str(&format!(".e-{}{{{}{}}}", css_class(&el.id), extra, props_decls(el)));
     }
     // 内置标题类 `.c-h1`–`.c-h5`（主题 `theme.headings` + 内置默认），排在 deck.styles 之前：
     // 同名类由 deck.styles / scheme.styles 继续覆盖，未写的属性照旧继承主题默认。
@@ -576,7 +806,7 @@ pub fn slide_html(deck: &Deck, slide: &Slide) -> String {
     };
 
     for el in &slide.elements {
-        out.push_str(&element_div(el, fold_of(&el.id)));
+        out.push_str(&element_div(el, fold_of(&el.id), ""));
     }
     out.push_str("</section>\n");
     out
@@ -1271,6 +1501,8 @@ pub fn preview_shell(deck: &Deck, index: usize) -> String {
 /// 指定「正在查看」的方案渲染预览壳（`mode` 通常来自 IDE 的 `preview_scheme`）
 pub fn preview_shell_with_scheme(deck: &Deck, index: usize, mode: &str) -> String {
     let mut s = head(deck, "预览", PREVIEW_CSS, None, mode);
+    // 编辑态：`html.editing` 让动效暂停（motion_css 里的闸门④）；放映/导出没有这个类，动效照常
+    s = s.replacen("<html lang=\"zh-CN\"", "<html class=\"editing\" lang=\"zh-CN\"", 1);
     s.push_str(&format!("<style>{}</style>\n", webkit_prefix_css(EDIT_CSS)));
     s.push_str("<div id=\"fit\"><div id=\"stage-host\">\n");
     if let Some(slide) = deck.slides.get(index) {
@@ -2044,6 +2276,124 @@ mod theme_mode_tests {
     use crate::model::{Deck, Theme};
 
     #[test]
+    fn motion_css_sweeps_only_cover_title_and_respects_switch() {
+        let mut deck = Deck::default();
+        deck.slides =
+            crate::model::slides_from_markdown("# 封面\n\n`标签`\n\n## 章节\n\n### 内容页\n\n- 要点\n\n# THANKS\n\n> 感谢观看\n");
+        let css = super::theme_css(&deck);
+        // ① 光影只作用于「首页（data-type=cover）的标题」——不是整页文字
+        assert!(css.contains("@keyframes mTextSweep{"), "应有文字光带关键帧");
+        assert!(
+            css.contains("html[data-theme=\"dark\"] .slide.active[data-type=\"cover\"] .c-h1-grad > .tx > span{"),
+            "渐变主题：动封面标题自己的渐变"
+        );
+        assert!(
+            css.contains("html[data-theme=\"dark\"] .slide.active[data-type=\"cover\"] .c-h1:not(.c-h1-grad) > .tx > span{"),
+            "渐变主题：普通纯色封面标题用光带"
+        );
+        assert!(
+            css.contains("html[data-theme=\"jbf-blue\"] .slide.active[data-type=\"cover\"] .c-h1 > .tx > span{"),
+            "纯色主题（jbf-blue）：封面标题一律光带"
+        );
+        // 尾页（thanks）同样加光带
+        assert!(
+            css.contains("html[data-theme=\"dark\"] .slide.active[data-type=\"thanks\"] .c-h1-grad > .tx > span{"),
+            "尾页也要有光带"
+        );
+        assert!(
+            css.contains("html[data-theme=\"jbf-blue\"] .slide.active[data-type=\"thanks\"] .c-h1 > .tx > span{"),
+            "纯色主题的尾页也要有光带"
+        );
+        // 往返：左→右，再右→左（alternate）。band 里一定是 `alternate`
+        assert!(
+            css.contains("animation:mTextSweep var(--m-glow-dur,16s) linear infinite alternate;"),
+            "光带要 alternate 往返（左→右、右→左）"
+        );
+        assert!(!css.contains(".slide.active .el-text"), "不能扫整页文字（只扫封面标题）");
+        assert!(css.contains("linear-gradient(90deg,currentColor 0%,currentColor 36%,"), "光带底色用 currentColor");
+        assert!(css.contains("animation:mTextSweep var(--m-glow-dur,16s) linear infinite"), "时长来自主题");
+        // 方向必须是「左 → 右」：background-position 的百分比越大，背景图越靠左，
+        // 所以 keyframes 要**递减**（95% → 5%）才对；写成 -150% → 250% 会变成从右往左（踩过）
+        assert!(
+            css.contains("@keyframes mTextSweep{from{background-position:95% 0}to{background-position:5% 0}}"),
+            "光带必须从左扫到右（position 递减）"
+        );
+        assert!(css.contains("background-size:300% 100%"), "亮带整轮都在文字内扫过");
+        // ② 背景不动：不生成背景光斑层
+        assert!(!css.contains("mGlowDiag"), "不该有背景光斑");
+        assert!(!css.contains(".slide::before{"), "不该有 .slide::before 光斑层");
+        // ③ 内置类 m-shimmer / m-breathe
+        assert!(css.contains(".c-m-shimmer{") && css.contains(".c-m-breathe{"));
+        // ④ 四条硬闸门：**每条选择器都带前缀**（`html.no-anim a, b` 只给第一条加前缀 → b 无条件命中）
+        for line in css.lines() {
+            if line.starts_with("html.no-anim ") || line.starts_with("html.editing ") {
+                for part in line.split('{').next().unwrap_or("").split(',') {
+                    let p = part.trim();
+                    assert!(
+                        p.starts_with("html.no-anim ") || p.starts_with("html.editing "),
+                        "闸门选择器漏了前缀：{p}"
+                    );
+                }
+            }
+        }
+        assert!(css.contains("@media (prefers-reduced-motion: reduce){") && css.contains("@media print{"));
+        // ④ᵇ 光带速度自适应：封面标题的元素规则里写入 `--m-glow-dur = 框宽 / speed`
+        let html = super::export_document(&deck);
+        let cover_title = deck.slides[0]
+            .elements
+            .iter()
+            .find(|e| super::is_cover_title_el(e))
+            .expect("封面应有 h1 标题");
+        let w = cover_title.frame.w;
+        let speed = deck
+            .scheme(&deck.default_scheme())
+            .unwrap()
+            .design
+            .spec
+            .motion
+            .unwrap()
+            .glow
+            .unwrap()
+            .speed
+            .unwrap();
+        let want = format!("--m-glow-dur:{}s;", super::n((w / speed).clamp(5.0, 40.0)));
+        assert!(
+            html.contains(&format!(".e-{}{{{}", super::css_class(&cover_title.id), want)),
+            "封面标题应按宽度写入时长（宽度 {w} / 速度 {speed} → {want}）"
+        );
+        // 尾页（thanks）的标题同样写入按宽度算的时长
+        let thanks_slide = deck
+            .slides
+            .iter()
+            .find(|s| s.eff_type() == "thanks")
+            .expect("应有尾页");
+        if let Some(t_el) = thanks_slide.elements.iter().find(|e| super::is_cover_title_el(e)) {
+            let want_t = format!("--m-glow-dur:{}s;", super::n((t_el.frame.w / speed).clamp(5.0, 40.0)));
+            assert!(
+                html.contains(&format!(".e-{}{{{}", super::css_class(&t_el.id), want_t)),
+                "尾页标题也要写时长（{want_t}）"
+            );
+        }
+        // 非封面/尾页的标题不写（光带本来就只作用于首页与尾页标题）
+        let off_ids: Vec<String> = deck
+            .slides
+            .iter()
+            .filter(|s| !matches!(s.eff_type(), "cover" | "thanks"))
+            .flat_map(|s| s.elements.iter().filter(|e| super::is_cover_title_el(e)).map(|e| e.id.clone()))
+            .collect();
+        for id in off_ids {
+            assert!(!html.contains(&format!(".e-{}{{--m-glow-dur", super::css_class(&id))));
+        }
+
+        // ⑤ 关掉总开关 → 一条动效都不发
+        deck.theme.motion = false;
+        let off = super::theme_css(&deck);
+        for k in ["mTextSweep", "mGlowDiag", "c-m-shimmer", "c-m-breathe", "no-anim", "prefers-reduced-motion"] {
+            assert!(!off.contains(k), "关掉后不该还有 {k}：{off}");
+        }
+    }
+
+    #[test]
     fn title_gradient_is_text_gradient_not_element_background() {
         // 封面：`h1` + 内置渐变类 `h1-grad`（deck 不写 styles["h1-grad"]，走 builtin_styles）
         let mut deck = Deck::default();
@@ -2056,7 +2406,7 @@ mod theme_mode_tests {
         let html = export_document(&deck);
         // ① 渐变只发给 `.c-h1-grad > .tx > span`（文字），元素本身那条规则里没有 background
         assert!(
-            html.contains(".c-h1-grad > .tx > span{background:linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet));"),
+            html.contains(".c-h1-grad > .tx > span{background:linear-gradient(90deg, var(--fg), var(--accent) 45%, var(--violet));"),
             "渐变应落在内层 span 上"
         );
         // 元素级 `.c-h1-grad{…}` 要么不出现（渐变类的 own 声明为空），要么不含任何 background；

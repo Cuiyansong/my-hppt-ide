@@ -5,7 +5,9 @@
     "base.dark / base.light 必须给全这两组 key（dark 是 `:root` 的默认盘，light 是 html[data-theme=\"light\"] 的默认盘）。",
     "schemes 是额外方案（键名 = 方案 id），只写要覆盖的键；deck 的 theme.schemes 写同名 id 可覆盖内置方案。",
     "deck 里的 theme.colors / theme.light / theme.vars 永远优先于这里的 base 值。",
-    "design.spec.pages = 首页（封面）/ 章节页 / 尾页规范：titleStyle(grad|solid) 决定主标题（封面与尾页的 `#`）是否挂内置渐变类 h1-grad；margin/top/各元素 size·weight·color·align·h·gap 是 Markdown 概要 → 幻灯片时对应页的排版来源。层级约定：# 主标题（封面/尾页）、## 章节页（大号序号 num + 标题 + tag）、### 章节下的独立 Slide。"
+    "design.spec.pages = 首页（封面）/ 章节页 / 尾页规范：titleStyle(grad|solid) 决定主标题（封面与尾页的 `#`）是否挂内置渐变类 h1-grad；margin/top/各元素 size·weight·color·align·h·gap 是 Markdown 概要 → 幻灯片时对应页的排版来源。层级约定：# 主标题（封面/尾页）、## 章节页（大号序号 num + 标题 + tag）、### 章节下的独立 Slide。",
+    "design.spec.motion = 动效：enabled(默认开) + glow(target=text|background：text 只让文字颜色被光带扫过、background 是整页光斑；dur/fromX..toX/blur/opacity/color) + shimmer(文字渐变流动) + breathe(呼吸) + gates(四条闸门)。color 必须写四套主题都有的 var(--x)（用 --accent）。deck 级总开关是 theme.motion（默认 true）。",
+    "glow.speed = 文字光带速度（px/秒，按封面标题框宽计）：导出时 --m-glow-dur = 框宽 / speed（clamp 5–40s）→ 标题越宽越慢、速度恒定；glow.dur 只是宽度未知时的兜底。"
   ],
   "version": 2,
   "base": {
@@ -200,6 +202,36 @@
                 "max": 3
               }
             }
+          },
+          "motion": {
+            "enabled": true,
+            "ease": "ease-in-out",
+            "glow": {
+              "dur": 16,
+              "fromX": -30,
+              "fromY": 10,
+              "toX": 65,
+              "toY": 10,
+              "blur": 52,
+              "opacity": 0.3,
+              "color": "var(--accent)",
+              "target": "text",
+              "speed": 66
+            },
+            "shimmer": {
+              "dur": 6,
+              "size": 260
+            },
+            "breathe": {
+              "dur": 6,
+              "min": 0.88
+            },
+            "gates": [
+              "prefers-reduced-motion",
+              "print",
+              "offSlide",
+              "editing"
+            ]
           }
         }
       }
@@ -395,6 +427,36 @@
                 "max": 3
               }
             }
+          },
+          "motion": {
+            "enabled": true,
+            "ease": "ease-in-out",
+            "glow": {
+              "dur": 18,
+              "fromX": -24,
+              "fromY": -28,
+              "toX": 58,
+              "toY": 48,
+              "blur": 60,
+              "opacity": 0.12,
+              "color": "var(--accent)",
+              "target": "text",
+              "speed": 60
+            },
+            "shimmer": {
+              "dur": 6,
+              "size": 260
+            },
+            "breathe": {
+              "dur": 6,
+              "min": 0.88
+            },
+            "gates": [
+              "prefers-reduced-motion",
+              "print",
+              "offSlide",
+              "editing"
+            ]
           }
         }
       }
@@ -633,6 +695,36 @@
                 "max": 3
               }
             }
+          },
+          "motion": {
+            "enabled": true,
+            "ease": "ease-in-out",
+            "glow": {
+              "dur": 22,
+              "fromX": -24,
+              "fromY": -28,
+              "toX": 58,
+              "toY": 48,
+              "blur": 64,
+              "opacity": 0.08,
+              "color": "var(--accent)",
+              "target": "text",
+              "speed": 56
+            },
+            "shimmer": {
+              "dur": 8,
+              "size": 0
+            },
+            "breathe": {
+              "dur": 6,
+              "min": 0.88
+            },
+            "gates": [
+              "prefers-reduced-motion",
+              "print",
+              "offSlide",
+              "editing"
+            ]
           }
         }
       }
@@ -846,6 +938,36 @@
                 "max": 3
               }
             }
+          },
+          "motion": {
+            "enabled": true,
+            "ease": "ease-in-out",
+            "glow": {
+              "dur": 16,
+              "fromX": -24,
+              "fromY": -28,
+              "toX": 58,
+              "toY": 48,
+              "blur": 52,
+              "opacity": 0.26,
+              "color": "var(--accent)",
+              "target": "text",
+              "speed": 66
+            },
+            "shimmer": {
+              "dur": 6,
+              "size": 260
+            },
+            "breathe": {
+              "dur": 6,
+              "min": 0.88
+            },
+            "gates": [
+              "prefers-reduced-motion",
+              "print",
+              "offSlide",
+              "editing"
+            ]
           }
         }
       }

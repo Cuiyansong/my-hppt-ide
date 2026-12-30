@@ -49,6 +49,7 @@ CHECKS = [
     ("预览编辑层（选中 / 拖拽 / 缩放后拖拽 / 平移）", "check_edit.py", ""),
     ("导出留边（16:9 / 4:3 × 6 种视口）", "check_letterbox.py", "report-letterbox.md"),
     ("导出目录面板滚动（25 / 60 页）", "check_outline.py", "report-outline.md"),
+    ("动效（光源斜扫 / m-* 类 / 四条闸门）", "check_motion.py", "report-motion.md"),
     ("chrome / 渐变与参考对齐", "check_chrome.py", "report-chrome.md"),
     ("目录页 goto 跳转落点", "check_goto.py", "report-goto.md"),
     ("外观方案（配色 + 样式覆盖）", "check_scheme.py", "report-scheme.md"),

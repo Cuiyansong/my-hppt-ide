@@ -5,6 +5,7 @@
 | 文件 | 对应设计 | 状态 |
 | --- | --- | --- |
 | [three-stage-flow-tasks.md](./three-stage-flow-tasks.md) | `design/designs/three-stage-flow.md` | ✅ 已完成（26/26，2026-12-30） |
+| [`[wip]llm-streaming-async-openai.md`](./%5Bwip%5Dllm-streaming-async-openai.md) | 无（工程实施项：换 LLM 客户端） | 🚧 WIP（仅规划，未开工，2026-12-30） |
 
 ## 约定
 

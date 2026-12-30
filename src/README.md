@@ -543,6 +543,15 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
 实现：`send_chat` 拆成「读输入框 → 清空 → `send_chat_text`」，tag 的 `on_click` 先 `set_value` 再调 `send_chat`，
 发送逻辑只有一份；单测 `ops_tests::chat_suggestions_are_stage_specific` 守着两份常量。
 
+## 动效（光源斜扫 / `m-*` 内置类 / 四条闸门）
+
+- **两级开关**：`deck.theme.motion`（默认 `true`，进 schema）+ 主题的 `design.spec.motion.enabled`（默认 `true`）；任一为 `false` 就不发任何动效 CSS。
+- **默认开箱效果**：**只给首页（`data-type="cover"`）与尾页（`data-type="thanks"`）的标题**——`render::motion_css()` 按主题的封面标题样式分流：纯色主题（light / jbf-blue）给 `.c-h1` 盖 `currentColor + var(--accent)` 光带；渐变主题（dark / jbf-dark）给 `.c-h1-grad` 加 `background-size:250%` 让它**自己的渐变流动**（不重写背景图）。选择器带 `.slide.active[data-type="cover"]`，所以**别的页与其它文字一律不动**，背景也没有光斑（`glow.target: "background"` 才是旧的整页光斑模式，内置主题都不用）。
+- **内置类（统一 `m-` 前缀）**：`m-shimmer`（文字渐变流动，配 `h1-grad`）、`m-breathe`（呼吸）；与 `h1`–`h5`/`h1-grad` 同级，不用写进 `deck.styles`。
+- **速度自适应**：主题给速度 `glow.speed`（dark 66 / light 60 / jbf-blue 56 / jbf-dark 66 px/s），导出时按封面标题框宽算 `--m-glow-dur = 宽 / speed`（clamp 5–40s）写进该元素规则 → 标题越宽越慢、横向速度恒定。
+- **四条硬闸门**：`prefers-reduced-motion` / `@media print` / `.slide:not(.active)` 暂停（当前页的类是 `.active`，不是 `.on` —— 这条曾经写错导致"全页都不动"）/ `html.editing`（② 编辑壳带这个类，预览与导出不带）/ 手动 `html.no-anim`。
+- **回归**：`bench/checks/check_motion.py`（17 项，含 `getAnimations()` 冻结两帧验证"在动"与"关得掉"）；单测 `motion_specs_present_and_dark_sweeps_left_to_right`、`motion_switch_defaults_on_and_can_be_turned_off`、`motion_css_emits_glow_classes_gates_and_respects_switch`。
+
 ## 多套大模型配置（配置 → 大模型配置…）
 
 - 弹窗最上面是**配置档案**：一行按钮列出全部档案，**生效那条是高亮的**（`.primary()`），点别的就切过去；

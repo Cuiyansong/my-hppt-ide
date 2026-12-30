@@ -81,6 +81,7 @@
 | `light.{bg,fg,accent,muted}` | `src/assets/themes.all.json` 的 `base.light.colors` | 输出 `html[data-theme="light"]{--bg:…;--fg:…;--accent:…;--muted:…;}`，逐键覆盖 base |
 | `mode` | `dark` | 初始主题，写进 `<html data-theme="…">`（S4） |
 | `remember` | `true` | 用 `localStorage['hppt-theme']` 记住切过的主题（S4） |
+| `motion` | `true` | **动效总开关（默认开）**：`false` → 导出件里一条动效 CSS 都不发（`.slide::before` 光源斜扫、`m-shimmer` / `m-breathe` 全没有）；老 deck 没这个字段按 `true` |
 
 ### `slides[]`
 
@@ -562,6 +563,99 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 `OUTLINE_GUIDE`（概要阶段机器协议）与 `DEFAULT_OUTLINE_PROMPT` 都把这三个约定写进去了，
 单测 `model::tests::markdown_cover_and_closing_match_reference` 守住转换 + 反推的一致性。
 
+### 2.17 动效（`theme.motion` + 主题 `design.spec.motion`）
+
+**开关两级**：`theme.motion`（deck 级，默认 `true`，见上表）→ 主题的 `design.spec.motion.enabled`（主题级，默认 `true`）。
+任一级为 `false` 就不发任何动效 CSS；反之导出件里自动出现下面这套。
+
+**默认开箱的效果（四套主题一致，只看首页 + 尾页）**：**「首页（`data-type="cover"`）与尾页（`data-type="thanks"`）
+的标题」会被光扫过**，而且是**往返**：`animation-direction: alternate` —— 先左→右，再右→左，无限循环
+（一个来回 = 2 × `--m-glow-dur`）。其它文字（副标 / 标签 / 内容页标题）与背景一律不动。
+
+| 主题的封面标题样式 | 做法 | 选择器 |
+| --- | --- | --- |
+| **纯色**（`light` / `jbf-blue`） | 盖一层光带：`linear-gradient(90deg, currentColor 0%, currentColor 36%, var(--accent) 50%, currentColor 64%, currentColor 100%)` + `background-clip:text` + 动 `background-position`（`95% → 5%`，**递减**才是左→右） | `html[data-theme="jbf-blue"] .slide.active[data-type="cover"] .c-h1 > .tx > span` |
+| **渐变**（`dark` / `jbf-dark` 的 `h1-grad`） | **不重写**它的渐变，只加 `background-size: 250% 100%` + 动 `background-position` → 自己的渐变流动起来 | `html[data-theme="dark"] .slide.active[data-type="cover"] .c-h1-grad > .tx > span` |
+| 渐变主题里的**纯色**封面标题（没有 `h1-grad`） | 同纯色主题的光带 | `html[data-theme="dark"] .slide.active[data-type="cover"] .c-h1:not(.c-h1-grad) > .tx > span` |
+
+- **速度自适应（按容器宽度）**：主题给的是**速度** `glow.speed`（px/秒），导出时按封面标题框宽算时长
+  `--m-glow-dur = 标题框宽 / speed`（clamp 5–40s），写在该元素的规则里（`.e-s1-t4{--m-glow-dur:17.6s;…}`）——
+  **标题越宽 → 时长越长、横向速度不变**；`glow.dur` 只在宽度未知时兜底。
+  | 主题 | `glow.speed` | 例子（框宽 1162px） |
+  | --- | --- | --- |
+  | `dark` / `jbf-dark` | 66 px/s | 17.6s |
+  | `light` | 60 px/s | 19.4s |
+  | `jbf-blue` | 56 px/s | 20.8s |
+  颜色取 `glow.color`（`var(--accent)`）。
+- 光带底色是 `currentColor`，所以**文字本色不变**，只有被亮带经过的那一段变亮。
+- 选择器带 `.slide.active[data-type="cover"|"thanks"]` → 只有这两页在各自激活时才扫（也不需要额外暂停规则）。
+- 整页背景（`.stage` 底色）完全不参与 —— **导出件里根本没有 `.slide::before` 规则**。
+
+| 主题 | `glow.target` | 光带时长 | 光带颜色 |
+| --- | --- | --- | --- |
+| `dark` | `text` | 16s | `var(--accent)` |
+| `light` | `text` | 18s | `var(--accent)` |
+| `jbf-blue` | `text` | 22s | `var(--accent)` |
+| `jbf-dark` | `text` | 16s | `var(--accent)` |
+
+**背景光斑模式（可选，默认不用）**：主题里把 `glow.target` 写成 `"background"` 时，
+才会退回到"整页 `.slide::before` 光斑"那种做法（`fromX/fromY → toX/toY` + `blur` + `opacity`，
+`--m-glow-dur` 驱动）。四套内置主题现在都用 `text`，所以**导出件里根本没有 `.slide::before` 规则**。
+
+**内置类（统一 `m-` 前缀，和 `h1`–`h5` / `h1-grad` 一样不用写进 `deck.styles`）**：
+
+| 类 | 效果 | 变量 |
+| --- | --- | --- |
+| `m-shimmer` | 文字渐变流动（`background-position` 0%→200%，配 `h1-grad` 这类渐变文字） | `--m-shimmer-dur` / `--m-shimmer-size` |
+| `m-breathe` | 元素不透明度呼吸（`--m-breathe-min` ↔ 1） | `--m-breathe-dur` / `--m-breathe-min` |
+
+```jsonc
+// 让某页标题的渐变流起来（AI 也能直接发这个 op）
+{ "op":"set_element", "id":"s1-e2", "classes":["h1","h1-grad","m-shimmer"] }
+```
+
+**四条硬闸门（由 `motion_css()` 统一输出，作者不用写、也写不坏）**：
+
+| 闸门 | 选择器 | 作用 |
+| --- | --- | --- |
+| 减少动效 | `@media (prefers-reduced-motion: reduce)` | 系统开了"减少动态效果"→ 全部 `animation:none` |
+| 打印 | `@media print` | 打印/导 PDF 一律静态 |
+| 非当前页 | `.slide:not(.active)` | 只有当前页在动（当前页的类是 `.active`，不是 `.on`） |
+| 编辑态 | `html.editing` | ② 工程的编辑壳带这个类 → 拖拽时不动；③ 预览与导出不带 → 照常动 |
+| 手动关 | `html.no-anim`（或 URL 带 `?noanim` 时由壳 JS 加上） | 用户/截图工具想静就来这个类 |
+
+**主题数据（`themes.all.json` → `design.spec.motion`）**：
+
+```jsonc
+"motion": {
+  "enabled": true, "ease": "ease-in-out",
+  "glow":    { "target": "text",   // text=只扫文字（默认）| background=整页光斑
+               "speed": 66,           // 文字光带速度（px/秒）：时长 = 封面标题框宽 / speed
+               "dur": 16, "color": "var(--accent)",   // dur 只是宽度未知时的兜底
+               "fromX": -30, "fromY": 10, "toX": 65, "toY": 10, "blur": 52, "opacity": 0.30 },
+  "shimmer": { "dur": 6, "size": 260 },
+  "breathe": { "dur": 6, "min": 0.88 },
+  "gates": ["prefers-reduced-motion", "print", "offSlide", "editing"]
+}
+```
+`color` **必须写四套主题都存在的 `var(--x)`**（用 `--accent`；`--glow-1/--glow-2` 只有 `jbf-*` 定义）——
+写成 `var(--glow-1)` 会让 dark/light 的光效解析失败变成"看不见"（踩过）。
+`from*/to*/blur/opacity` 只有 `target: "background"` 时才用到；`text` 模式只用 `dur` + `color`。
+
+**性能禁忌**：只动 `transform` / `opacity` / `filter`；不要动大面积 `background-position`/`box-shadow`；
+不要对 `.stage` / `.slide` 自身动 `transform`（缩放走 `--k`）。
+
+**回归**：`bench/checks/check_motion.py`（28 项）—— 只有「封面标题」的选择器（渐变主题 `c-h1-grad` 流动 /
+`c-h1:not(.c-h1-grad)` 光带；纯色主题 `c-h1` 光带），**没有** `.slide.active .el-text` 全局光带、**没有** `.slide::before`；
+冻结 4%/96% 两帧按 CSS 公式算亮带中心 x=(1-size)·P+size/2 **变大**（左→右；`background-position` 本身是递减的）；封面标题保留自己的渐变（内置 `h1-grad` = 90deg 左→右；deck 自定义的按 deck）；
+封面副标/标签与其它页 `h2` 的 `animationName` 都是 `none`；背景 `background-image: none` 且 `::before content: none`；
+`no-anim` 与 `--force-prefers-reduced-motion` 两帧相同；切 `light` 后颜色 `#0e7490`；
+时长 = 框宽 / speed（参考件 1162px / 66 = 17.6s），把标题框宽砍到 1/3 时长也变 1/3；`theme.motion=false` 一条都没有；
+并断言**闸门每条选择器都带前缀**。
+单测：`model::tests::motion_specs_present_and_dark_sweeps_top_left_to_bottom_right`、
+`model::tests::motion_switch_defaults_on_and_can_be_turned_off`、
+`render::theme_mode_tests::motion_css_emits_glow_classes_gates_and_respects_switch`。
+
 ## 3. 校验规则（`validate()`）
 
 在**载入**、**保存**、**导出**前都会跑；返回一组可读错误，非空则拒绝。
@@ -815,7 +909,7 @@ Rust 侧类型：`model::DesignSpec` / `DesignColor` / `DesignRules` / `DesignPa
 
 **主标题渐变样式在主题里的落点**：主题只给 `titleStyle`（grad/solid）；
 CSS 本身是内置命名样式类 **`h1-grad`**（`model::builtin_styles()`）：
-`background: linear-gradient(120deg, var(--fg), var(--accent) 45%, var(--violet)); background-clip: text; color: transparent`——
+`background: linear-gradient(90deg, var(--fg), var(--accent) 45%, var(--violet)); background-clip: text; color: transparent`（**左 → 右**）——
 三个端点全是主题变量，所以换方案时渐变颜色自动跟着变。
 
 **是「文字渐变」不是「元素背景渐变」**（走查项，`check_scheme.py` ⑥ + 单测
