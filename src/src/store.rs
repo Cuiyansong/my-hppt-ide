@@ -8,10 +8,16 @@ use std::path::{Path, PathBuf};
 
 /// 没指定路径时的默认工程：`<cwd>/decks/deck.hppt.json`
 pub fn default_deck_path() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("decks")
-        .join("deck.hppt.json")
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // 双击 .app / `open` 启动时 cwd 是 `/`（不可写）→ 落到 ~/Documents/decks/deck.hppt.json
+    let base = if cwd == Path::new("/") {
+        std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Documents"))
+            .unwrap_or(cwd)
+    } else {
+        cwd
+    };
+    base.join("decks").join("deck.hppt.json")
 }
 
 /// 导出产物路径：同目录、去掉 `.hppt` 后缀、扩展名 `.html`
@@ -311,14 +317,14 @@ pub fn load_store() -> AiStore {
     if let Some(old) = legacy_config_path() {
         if let Ok(raw) = fs::read_to_string(&old) {
             let s = parse_store(&raw);
-            let _ = save_store(&s); // 迁移：写到工程目录
+            let _ = save_store(&s); // 迁移：写到用户目录（仓库里那份请手动删掉）
             return s;
         }
     }
     AiStore::default()
 }
 
-/// 写配置（多档案版）到工程目录；文件权限 600（里面有 API Key）
+/// 写配置（多档案版）到用户目录；文件权限 600（里面有 API Key）
 pub fn save_store(s: &AiStore) -> Result<PathBuf, String> {
     save_store_to(s, &config_path())
 }
@@ -341,11 +347,12 @@ pub fn mask_secret(s: &str) -> String {
     format!("{head}********{tail}")
 }
 
-/// 配置文件路径：**工程目录**下的 `.hppt-ide/config.json`
+/// 配置文件路径：**用户目录**下的 `.hppt-ide/config.json`（刻意不放进仓库）
 ///
 /// - 优先 `$HPPT_CONFIG`（测试 / 临时切换用）；
-/// - 否则 `gpui-demo/.hppt-ide/config.json` —— 用 `CARGO_MANIFEST_DIR`（编译期工程目录），
-///   不管从哪个 cwd 启动都指向同一份，跟着仓库走（可以进 git，换机器带一条就够）。
+/// - 否则 `$HOME/.hppt-ide/config.json`。
+///
+/// 里面有 API Key，放进仓库会随代码一起发布 → 永远落在仓库外。
 pub fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("HPPT_CONFIG") {
         let p = p.trim();
@@ -353,15 +360,15 @@ pub fn config_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".hppt-ide")
-        .join("config.json")
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".hppt-ide").join("config.json")
 }
 
-/// 旧位置（用户目录）的配置，只用于一次性迁移
+/// 旧位置（仓库里 `src/.hppt-ide/config.json`）的配置，只用于一次性迁移到用户目录
 fn legacy_config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".hppt-ide").join("config.json");
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".hppt-ide")
+        .join("config.json");
     p.exists().then_some(p)
 }
 

@@ -9575,19 +9575,19 @@ mod ops_tests {
     }
 
     #[test]
-    fn config_lives_in_the_project_dir() {
+    fn config_lives_outside_the_repo() {
         use crate::store::config_path;
         let p = config_path();
         let s = p.to_string_lossy().to_string();
-        // 不放在用户目录：默认就在工程目录下的 .hppt-ide/config.json
+        // 配置里有 API Key：必须在仓库外（用户目录），否则一发布就泄露
         if std::env::var("HPPT_CONFIG").map(|v| v.trim().is_empty()).unwrap_or(true) {
             assert!(s.contains(".hppt-ide/config.json"), "{s}");
+            let home = std::env::var("HOME").unwrap_or_default();
+            assert!(s.starts_with(&home), "应在用户目录下：{s}");
             assert!(
-                s.starts_with(env!("CARGO_MANIFEST_DIR")),
-                "应在工程目录下：{s}"
+                !s.starts_with(env!("CARGO_MANIFEST_DIR")),
+                "不应落在仓库里：{s}"
             );
-            let legacy = format!("{}/.hppt-ide", std::env::var("HOME").unwrap_or_default());
-            assert!(!s.starts_with(&legacy), "不应落在用户目录：{s}");
         }
     }
 
