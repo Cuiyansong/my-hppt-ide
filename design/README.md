@@ -23,16 +23,19 @@
 - [background-motion-research.md](./requirements/background-motion-research.md) — 动态背景与流动光效调研：CSS-only（`@keyframes` + 伪元素）为首选、主题档 `design.motion` + 三个内置类、四条硬闸门（reduced-motion / 非当前页 / 打印 / 编辑态）、`getAnimations()` 冻结规则（已实测）。
 - [shape-drawing-research.md](./requirements/shape-drawing-research.md) — 图形绘制（形状/线条/图标）技术调研：CSS 形状 vs 内联 SVG vs data-URI vs canvas 的对比与结论（含安全白名单、交互、数据模型、分阶段与 7 条待验假设，A1/A2 已实测）。
 - [outline-mode-plan.md](./requirements/outline-mode-plan.md) — 「新建 PPT 概要」模式的实施计划与已确认决策（已实现的最小版本）。
+- [image-element-research.md](./requirements/image-element-research.md) — 图片元素调研：格式支持矩阵（png/jpg/gif/svg/webp…）、存储方案对比（**Q1 拍板：字节进 `hppt.json` 的 `deck.assets` 表 + `asset:<hash>` 引用，工程保持单文件、上下文剔除 base64**）、体积与安全面（Q2–Q4 已拍板）、4 条待验假设。
 
 ### 设计（`designs/`）
 
 - [design-schemes-plan.md](./designs/design-schemes-plan.md) — 多套可切换观感方案（Design Schemes）的术语、schema 与渲染设计。
 - [outline-editor-design.md](./designs/outline-editor-design.md) — 大纲的数据模型（`deck.outline`）、Markdown 方言解析/反序列化、同步计划 `plan_sync`/`apply_sync`、视图与 AI 对话设计、风险与分阶段实施。
 - [three-stage-flow.md](./designs/three-stage-flow.md) — 三阶段流程（① 概要 → ② schema 拖拽编辑 → ③ 预览导出）：产物链、`Stage` 状态机、统一外壳与阶段条、WebView 显隐单点化、分阶段实施计划。
+- [image-element-design.md](./designs/image-element-design.md) — 图片元素设计：`Props::Image` 模型、`deck.assets` 内联资产表（`prune_assets` 剪枝、`Arc<str>` 让 undo 快照不拷 base64）、`<img>` 沙箱安全面、编辑器插入/等比缩放/位置交互、ops 与上下文剔 base64、P0–P3 分阶段与验收。
 
 ### 实施清单（`plan/`）
 
 - [three-stage-flow-tasks.md](./plan/three-stage-flow-tasks.md) — 三阶段流程的 26 项任务清单（P0–P4，每期有门禁、验收命令、风险与回滚）。
+- [image-element-tasks.md](./plan/image-element-tasks.md) — 图片元素的 21 项任务清单（P0 模型/资产/渲染 → P1 交互 → P2 清理 → P3 可选）· ✅ 19/21 完成（2026-12-31）
 - [`[wip]llm-streaming-async-openai.md`](./plan/%5Bwip%5Dllm-streaming-async-openai.md) — 🚧 WIP：把 `call_model` 的 `curl` 换成 `async-openai`（专用 tokio runtime），加流式「思考过程」显示与 `reasoning_effort` / `extra_body` 配置（P0–P3 分工、验收与风险）。
 
 ## 相关

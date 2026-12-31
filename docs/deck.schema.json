@@ -35,6 +35,18 @@
       "maxLength": 64000,
       "description": "概要（Markdown 文本）：内容层的真相，随工程一起保存。`#` / `##` / `###` + 空格各开一页（与 slides_from_markdown 同一规则）。空字符串不序列化。"
     },
+    "assets": {
+      "type": "object",
+      "default": {},
+      "maxProperties": 64,
+      "propertyNames": {
+        "$ref": "#/$defs/AssetKey"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/ImageDataUri"
+      },
+      "description": "图片资产表：内容哈希（sha256 前 16 位小写 hex）→ 完整 data URI。图片字节就装在工程文件里（单文件，搬移不丢图）；元素用 src:\"asset:<hash>\" 引用。空表不序列化。**喂给大模型时整表剔除**。"
+    },
     "slides": {
       "type": "array",
       "default": [],
@@ -501,8 +513,99 @@
         },
         {
           "$ref": "#/$defs/TableProps"
+        },
+        {
+          "$ref": "#/$defs/ImageProps"
         }
       ]
+    },
+    "AssetKey": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "资产键：图片字节的 sha256 前 16 位小写十六进制"
+    },
+    "ImageDataUri": {
+      "type": "string",
+      "maxLength": 8000000,
+      "pattern": "^data:image/(png|jpeg|gif|svg\\+xml|webp|avif|bmp);base64,.+$",
+      "description": "完整 data URI：mime 必须在白名单内，且必须是 base64"
+    },
+    "ImageSrc": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^asset:[0-9a-f]{16}$",
+          "description": "引用 deck.assets 里的已有图片（推荐；同图去重、上下文不泄 base64）"
+        },
+        {
+          "$ref": "#/$defs/ImageDataUri"
+        }
+      ],
+      "description": "图片源：只能是 asset:<16位hex> 或 data:image/…;base64,…；不接受路径 / http(s) / file: / javascript:"
+    },
+    "ImageProps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "src"
+      ],
+      "description": "图片元素：渲染成 .el.el-image > img，几何仍由 frame 控制（拖拽/缩放/旋转/吸附/步骤/折叠/点击行为全部复用）",
+      "properties": {
+        "type": {
+          "const": "image"
+        },
+        "src": {
+          "$ref": "#/$defs/ImageSrc"
+        },
+        "alt": {
+          "type": "string",
+          "default": "",
+          "maxLength": 200,
+          "description": "无障碍文本；也是图片缺失时占位框的说明"
+        },
+        "fit": {
+          "type": "string",
+          "enum": [
+            "contain",
+            "cover",
+            "fill"
+          ],
+          "default": "contain",
+          "description": "→ CSS object-fit：contain（适应）/ cover（填充）/ fill（拉伸）"
+        },
+        "radius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 999,
+          "default": 0,
+          "description": "圆角 px（与 shape.radius 同名同义；style.border-radius 可覆盖）"
+        },
+        "pos": {
+          "type": "string",
+          "default": "50% 50%",
+          "maxLength": 40,
+          "description": "→ CSS object-position（cover 时的取景窗口）：1–2 个关键词或「数字+%/px」，如 50% 50% / left top"
+        },
+        "nat": {
+          "type": "array",
+          "default": [],
+          "description": "原始像素 [w,h]（可缺省）。只用于「还原比例 / 等比计算」，不参与布局",
+          "oneOf": [
+            {
+              "maxItems": 0
+            },
+            {
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          ]
+        }
+      }
     },
     "TextProps": {
       "type": "object",

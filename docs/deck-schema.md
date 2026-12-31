@@ -47,6 +47,7 @@
 | `css` | string | 否 | `""` | 用户 CSS，随工程保存、导出时带上 |
 | `js` | string | 否 | `""` | 用户 JS，每次渲染后重跑、导出时执行 |
 | `outline` | string | 否 | `""` | 概要（Markdown 文本，**内容层真相**）；空字符串不写进 JSON；上限 64000 字符，见 §2.15 |
+| `assets` | object | 否 | `{}` | **图片资产表**：内容哈希（sha256 前 16 位 hex）→ 完整 data URI。空时不出现在 JSON 里；见 §2.18 |
 | `slides` | array | 否 | `[]` | **至少 1 页**（`validate` 检查） |
 | `styles` | object | 否 | `{}` | **命名样式（类）**：名字 → CSS 声明表，见 §2.6；空时不出现在 JSON 里 |
 | `chrome` | object | 否 | 全开（六项默认都 true） | 放映界面开关：`progress` / `dots` / `counter` / `nav` / `outline` / `hint`，见 §2.7 |
@@ -115,7 +116,7 @@
 | `w` `h` | number | **是** | — | ≥ 0（`validate` 检查）；渲染时 `box-sizing: border-box` |
 | `rot` | number | 否 | `0` | 角度 deg → `transform: rotate()` |
 
-### `props`：两种元素类型
+### `props`：四种元素类型
 
 **`type: "text"`**
 
@@ -133,6 +134,8 @@
 | --- | --- | --- | --- | --- |
 | `fill` | Color | 是 | 见 §3 | 纯色/变量（渐变、图片填充未支持） |
 | `radius` | number | 是 | — | 圆角 px |
+
+**`type: "table"`** / **`type: "image"`** 见 §2.12 / §2.18。
 
 ### 2.5 `style`：元素级 CSS 声明（CSS 属性名 → 值）
 
@@ -656,6 +659,105 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 `model::tests::motion_switch_defaults_on_and_can_be_turned_off`、
 `render::theme_mode_tests::motion_css_emits_glow_classes_gates_and_respects_switch`。
 
+### 2.18 图片元素与内联资产表（`assets` + `type: "image"`）
+
+图片**字节直接装在工程文件里**（单文件，搬移/发送不丢图），元素只引用哈希。
+
+```jsonc
+{
+  "assets": { "9f2c1a4b7d0e5f38": "data:image/png;base64,iVBORw0KGgo…" },
+  "slides": [{
+    "elements": [{
+      "id": "s1-x3",
+      "frame": { "x": 320, "y": 180, "w": 640, "h": 360, "rot": 0 },
+      "props": {
+        "type": "image",
+        "src": "asset:9f2c1a4b7d0e5f38",
+        "alt": "系统架构示意图",
+        "fit": "contain",
+        "radius": 12,
+        "pos": "50% 50%",
+        "nat": [1600, 900]
+      }
+    }]
+  }]
+}
+```
+
+**`deck.assets`**
+
+| 字段 | 类型 | 约束 | 说明 |
+| --- | --- | --- | --- |
+| 键 | string | `^[0-9a-f]{16}$` | 图片字节的 sha256 前 16 位 hex（内容哈希） |
+| 值 | string | `data:image/<白名单mime>;base64,…`，≤ 8,000,000 字符 | **完整 data URI**，可直接进 `<img src>` |
+| 条目数 | — | ≤ 64 | 超过拒绝导入 |
+| 空表 | — | `skip_serializing_if` | 没图片的工程序列化结果**一字不变**（老工程零迁移） |
+
+**`type: "image"` 的 props**
+
+| 字段 | 类型 | 必填 | 默认 | 约束 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `src` | string | 是 | — | `asset:<16hex>`（**必须在 `assets` 里**）或 `data:image/<mime>;base64,…` | 两种形态；不接受路径 / `http(s)` / `file:` / `javascript:` |
+| `alt` | string | 否 | `""` | ≤ 200 字符 | 无障碍文本；也是占位框里的说明 |
+| `fit` | enum | 否 | `contain` | `contain` \| `cover` \| `fill` | → CSS `object-fit` |
+| `radius` | number | 否 | `0` | `0..=999` | 圆角 px（与 `shape.radius` 同名同义） |
+| `pos` | string | 否 | `"50% 50%"` | 1–2 个 token，≤ 40 字符 | → CSS `object-position` |
+| `nat` | number[] | 否 | `[]` | 空或 `[w,h]` 且均 > 0 | 原始像素，**不参与布局**（只用于等比/还原比例） |
+
+**渲染映射**
+
+```html
+<div class="el el-image e-s1-x3" data-id="s1-x3" data-type="image">
+  <img src="data:image/png;base64,…" alt="系统架构示意图" draggable="false" decoding="async">
+</div>
+```
+
+| CSS | 来源 |
+| --- | --- |
+| 几何 `left/top/width/height`、`rot` | `frame`（与其它元素一致） |
+| `border-radius:<r>px` | `props.radius`（`style.border-radius` 可覆盖） |
+| `--img-fit` / `--img-pos` | `props.fit` / `props.pos`；`BASE_CSS` 里 `.el-image>img{object-fit:var(--img-fit,contain);object-position:var(--img-pos,50% 50%)}` |
+| `.el-image{overflow:hidden}` | 让圆角裁到 `img` 上 |
+| `.el-image>img{pointer-events:none;user-select:none;-webkit-user-drag:none}` | 命中落在 `.el` div（hover/点击/拖拽照旧）；避开原生 HTML5 拖拽打断编辑器手势 |
+| 占位框 `.el-image-miss` | `src` 查不到 / 超单页 12MB 预算时（虚线框 + 说明，**不崩不空白**） |
+
+**动画 SVG（SMIL）单独说明**
+
+`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>` 这类声明式动画，**必须内联进 DOM 才会在 WebKit 里播**：
+实测同一条 SVG 在 ② 工程（`with_html` 加载，about:blank）里用 `<img>` 能动，但 ③ 预览（`load_url(hppt://…)` 加载的文档）里
+`<img>` 不动（`getCurrentTime()` 在走、rAF 60fps，画面偏偏不更新），换成内联 `<svg>` 后两端都动。
+所以渲染时：**动画 SVG → 清洗后内联 `<svg>`；静态 SVG / 位图 → 保持 `<img>`**（零改动）。
+带 `<style>` 的 CSS 动画 SVG 仍走 `<img>`（`<style>` 会污染整页 CSS，不清洗放行）—— 这类在 Chrome 里能动，WebKit 里是静的。
+
+**安全与限额**
+
+| 项 | 规则 |
+| --- | --- |
+| 承载方式 | **静态图片/SVG 一律 `<img>`**（`<img>` 里的 SVG 不执行脚本、不加载外链）；**唯一例外：含 SMIL 动画的 SVG 会先清洗再内联成 `<svg>`** —— WebKit 在 URL 加载的文档里不播 `<img>` 里的 SMIL（③ 预览就是 URL 加载的文档，见下「动画 SVG」） |
+| 内联 SVG 的清洗 | 拒 `<script>` / `<foreignObject>` / `<iframe` / `<style` / 事件属性 `on*=` / `javascript:` / 外链 `href="http`、`url(http` / `<!ENTITY`；过不了就退回 `<img>`。另外给 SVG 内部 `id` 与 `url(#…)` / `href="#…"` 统一加 `e-{元素 id}-` 前缀（同一 SVG 插两次或多张撞 id 时不串色），并按 `fit` 写 `preserveAspectRatio`（contain→meet / cover→slice / fill→none），`alt` 变 `role="img" aria-label` |
+| mime 白名单 | `image/png` · `image/jpeg` · `image/gif` · `image/svg+xml` · `image/webp` · `image/avif` · `image/bmp` |
+| 导入校验 | 扩展名 + 魔数**双校验**（拒「改名成 .png 的 SVG/HTML」）；SVG 拒 `<!ENTITY` / `<script` |
+| 单张上限 | 原图 5 MB（`IMG_MAX_BYTES`）；超过直接拒绝 |
+| 单页预算 | 内联 12 MB（`IMG_PAGE_BUDGET`）；超过的后续图片渲染占位框 + 状态栏警告 |
+| 不解码 base64 | `validate()` 只做 O(1) 的前缀/长度判定，不解码、不算哈希（省每次保存的 5MB 哈希） |
+
+**AI / 上下文**
+
+- `build_chat_context` **不遍历 `deck.assets`** → 过滤 base64 是结构性的（整表跳过），不靠正则扫字符串。
+- 【可用图片】段只列 `asset:<hash> type W×H 大小`；`element_brief` 输出 `image src=asset:9f2c1a4b… fit=contain nat=1600×900`。
+- ops：`set_element` 的 `src` **只能是 `deck.assets` 里已有的 `asset:<hash>`**（不能造 base64 / 路径 / URL）；`add_element type=image` 同理。这是「AI 只能把已有图片挂到其它元素上，不能凭空造图」。
+- `build_messages` 组装完有兜底自检：出现 `base64,` 就丢弃该段（正常路径不该触发）。
+
+**已知限制**
+
+- GIF 动画不受 CSS 控制：`prefers-reduced-motion` / `no-anim` 闸门**关不掉 GIF 动画**。
+- 位图跟随 `--k` 放大变糊（SVG 无损）。
+- 概要 → 重新生成工程会丢弃图片元素（字节仍在 `assets` 里，下次保存时由 `prune_assets` 清掉未引用条目）。
+- 单个 `deck.hppt.json` 会因为图片变大（原图 ×1.33）；交给大模型前请确认上下文已剔表。
+
+**相关单测**：`model::tests::image_src_forms_are_validated`、`model::tests::deck_without_images_serializes_without_assets_field`、
+`model::tests::image_pos_and_src_helpers`、`image::tests::*`、`render::image_render_tests::*`。
+
 ## 3. 校验规则（`validate()`）
 
 在**载入**、**保存**、**导出**前都会跑；返回一组可读错误，非空则拒绝。
@@ -679,6 +781,13 @@ document.documentElement.dataset.theme=(s||m);}catch(e){}</script>
 | `slide.type` | 非空时必须是 `cover/section/toc/content/thanks` 之一 |
 | `theme.light.*` | 非空时必须是合法颜色（`#rrggbb` / `var(--x)` / `transparent`） |
 | `table` 元素 | 字号 8–40；至少有表头或数据；各行与表头列数一致 |
+| `image.src` | 只能是 `asset:<16位hex>`（**且必须在 `deck.assets` 里**）或 `data:image/<白名单mime>;base64,…`（≤ 8,000,000 字符）；路径 / `http(s)` / `file:` / `javascript:` 全拒 |
+| `image.alt` | ≤ 200 字符 |
+| `image.fit` | `contain` / `cover` / `fill` 之一 |
+| `image.radius` | 0–999 |
+| `image.pos` | 1–2 个 token，每个是 `left/right/top/bottom/center/0` 或「数字+%/px」，总长 ≤ 40 |
+| `image.nat` | 空数组，或 `[w,h]` 且两值都 > 0 |
+| `assets` 表 | 键必须是 16 位小写 hex；值必须是白名单 mime 的 `data:image/<mime>;base64,…` 且 ≤ 8,000,000 字符；条目 ≤ 64 |
 | `theme.mode` | `dark` / `light` |
 | `transition.type` | `fade/slide-y/slide-x/none` 之一 |
 | `transition.distance` | 0–240 px；`duration` ≤ 3000 ms |
@@ -995,7 +1104,7 @@ system_prompt → 【当前主题…】design 约束 → deck_prompt（美化提
 
 | 缺口 | 说明 |
 | --- | --- |
-| `image` / `code` / `html` 元素类型 | Phase 3+，一旦加就有各自的 props 分支 |
+| `image` / `code` / `html` 元素类型 | `image` 已进 schema（§2.18）；`code` / `html` 仍待 Phase 3+ |
 | 富文本 runs | 目前 `text` 是纯字符串，混排加粗需要用 `css` 或 `js` 兜 |
 | 多选 / 分组 | 模型无 `group`、无 `selected`（选中态不进模型） |
 | 撤销栈 | 无操作日志字段（目前靠 `decks/` 文件快照） |

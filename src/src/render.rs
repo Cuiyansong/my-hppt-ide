@@ -11,6 +11,37 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// 属性值专用转义：`esc` 只转 `& < >`，`alt="a\"b"` 会直接破属性 → 这里补上引号。
+fn esc_attr(s: &str) -> String {
+    esc(s).replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// 占位框里的补充说明：有 alt 就带上（转义过）
+pub(crate) fn miss_tail(alt: &str) -> String {
+    let a = alt.trim();
+    if a.is_empty() {
+        String::new()
+    } else {
+        format!("<br>{}", esc_attr(a))
+    }
+}
+
+/// 图片 `src` → 可直接放进 `<img src>` 的 data URI。
+///
+/// * `asset:<hash>` → 查 `deck.assets`（内容哈希 → data URI）
+/// * `data:image/…` → 原样（Q3 允许的第二种形态）
+/// * 其他 / 查不到 → `None`（调用方渲染占位框）
+fn img_uri<'a>(deck: &'a Deck, src: &'a str) -> Option<&'a str> {
+    let s = src.trim();
+    if let Some(key) = s.strip_prefix("asset:") {
+        return deck.assets.get(key).map(|v| &**v);
+    }
+    if s.starts_with("data:image/") {
+        return Some(s);
+    }
+    None
+}
+
 fn n(v: f32) -> String {
     if v.fract() == 0.0 {
         format!("{}", v as i64)
@@ -387,6 +418,21 @@ html,body{margin:0;padding:0}
 .el-table thead tr{background:var(--hl-bg,rgba(148,163,184,.10));}
 .el-table tbody tr.odd{background:rgba(148,163,184,.06);}
 .el-table tbody tr:last-child td{border-bottom:0;}
+/* 图片：外层 div 负责几何/圆角/裁剪，img 负责填充；pointer-events:none 让命中落在 .el 上
+   （否则悬停/点击/拖拽的命中测试会被 img 拦住）；-webkit-user-drag:none 避免按住图片
+   触发原生 HTML5 拖拽把编辑器的 mousedown 拖动手势打断。 */
+.el-image{overflow:hidden;}
+/* 动画 SVG（SMIL）内联进 DOM 时要的样式：撑满、不吃鼠标（命中仍落在 .el 上）。
+   !important：SVG 文件自己可能带 style="width:1080px"，不能让它盖掉装框尺寸。 */
+.el-image>svg{width:100%!important;height:100%!important;display:block;pointer-events:none;border-radius:inherit;}
+.el-image>img{width:100%;height:100%;display:block;border-radius:inherit;
+  object-fit:var(--img-fit,contain);object-position:var(--img-pos,50% 50%);
+  pointer-events:none;user-select:none;-webkit-user-drag:none;}
+/* 图片缺失/超预算时的占位框（不崩、不空白） */
+.el-image-miss{display:flex;align-items:center;justify-content:center;
+  border:1px dashed var(--line,rgba(148,163,184,.45));border-radius:inherit;
+  color:var(--muted,#94a3b8);font:12px/1.4 var(--font-body,sans-serif);
+  text-align:center;padding:8px;overflow:hidden;}
 "#;
 
 const PREVIEW_CSS: &str = r#"html,body{height:100%;overflow:hidden;background:var(--bg,#0b1220);}
@@ -466,6 +512,15 @@ fn props_decls(el: &Element) -> String {
             n(*radius)
         )),
         Props::Table { size, .. } => decl.push_str(&format!("font-size:{}px;", n(*size))),
+        // 图片：只写两个 CSS 变量（规则在 BASE_CSS 里），圆角走 border-radius
+        Props::Image {
+            fit, radius, pos, ..
+        } => decl.push_str(&format!(
+            "border-radius:{}px;--img-fit:{};--img-pos:{};",
+            n(*radius),
+            fit,
+            pos
+        )),
     }
     decl
 }
@@ -558,7 +613,13 @@ fn cover_title_duration(deck: &Deck, slide: &Slide) -> Option<String> {
     Some(format!("{}s", n(dur)))
 }
 
-fn element_div(el: &Element, fold_by: Option<(&str, bool)>, extra_class: &str) -> String {
+fn element_div(
+    el: &Element,
+    deck: &Deck,
+    fold_by: Option<(&str, bool)>,
+    extra_class: &str,
+    budget: &mut usize,
+) -> String {
     let cls = css_class(&el.id);
     let (kind_class, kind_name, body) = match &el.props {
         // 文字内容包一层 <span>：`background-clip:text` 的渐变要画在**文字宽度**的盒子上，
@@ -572,6 +633,48 @@ fn element_div(el: &Element, fold_by: Option<(&str, bool)>, extra_class: &str) -
             format!("<span class=\"tx\"><span>{}</span></span>", esc(text)),
         ),
         Props::Shape { .. } => ("el-shape", "shape", String::new()),
+        // 图片：`asset:<hash>` 查 deck.assets；`data:` 原样。查不到 / 超预算 → 占位框。
+        // 单页累计超 `IMG_PAGE_BUDGET`（12MB）时，后续图片不再内联（不静默产出巨无霸 HTML）。
+        Props::Image { src, alt, fit, .. } => {
+            // 动画 SVG（SMIL）必须内联进 DOM：WebKit 在 URL 加载的文档里不跑 `<img>` 里的 SVG 动画
+            // （③ 预览就是 URL 加载的文档 → 以前会「导入后不播」）。清洗不过就退回 `<img>`。
+            let inlined = img_uri(deck, src).and_then(|uri| {
+                let text = crate::image::data_uri_text(uri)?;
+                if !crate::image::svg_is_animated(&text) {
+                    return None;
+                }
+                let pfx = format!("e-{}-", css_class(&el.id));
+                crate::image::inline_svg(&text, &pfx, fit, alt)
+            });
+            let body = match img_uri(deck, src) {
+                _ if inlined.is_some() => {
+                    let svg = inlined.unwrap_or_default();
+                    if svg.len() <= *budget {
+                        *budget -= svg.len();
+                        svg
+                    } else {
+                        "<div class=\"el-image-miss\">图片过大，已跳过渲染（超出单页 12 MB 预算）</div>".into()
+                    }
+                }
+                Some(uri) if uri.len() <= *budget => {
+                    *budget -= uri.len();
+                    format!(
+                        "<img src=\"{}\" alt=\"{}\" draggable=\"false\" decoding=\"async\">",
+                        uri,
+                        esc_attr(alt)
+                    )
+                }
+                Some(_) => format!(
+                    "<div class=\"el-image-miss\">图片过大，已跳过渲染（超出单页 12 MB 预算）{}</div>",
+                    miss_tail(alt)
+                ),
+                None => format!(
+                    "<div class=\"el-image-miss\">图片缺失{}</div>",
+                    miss_tail(alt)
+                ),
+            };
+            ("el-image", "image", body)
+        }
         Props::Table {
             header,
             rows,
@@ -654,6 +757,8 @@ fn element_div(el: &Element, fold_by: Option<(&str, bool)>, extra_class: &str) -
 /// 也就是：**props < 类 < 元素 style**；随便写的用户 CSS（`#user-css`）排最后，能压过全部。
 pub fn slide_html(deck: &Deck, slide: &Slide) -> String {
     let mut rules = String::new();
+    // 单页图片内联字节预算（超出则渲染占位框 + 状态栏警告，见 element_div）
+    let mut budget = crate::model::IMG_PAGE_BUDGET;
     // 封面标题的文字光带：速度固定（px/s）、时长按「标题框宽」自适应 → 标题越宽越慢
     // 首页（cover）与尾页（thanks）的标题都有文字光带 → 都按框宽算时长
     let cover_dur = if matches!(slide.eff_type(), "cover" | "thanks") {
@@ -806,7 +911,7 @@ pub fn slide_html(deck: &Deck, slide: &Slide) -> String {
     };
 
     for el in &slide.elements {
-        out.push_str(&element_div(el, fold_of(&el.id), ""));
+        out.push_str(&element_div(el, deck, fold_of(&el.id), "", &mut budget));
     }
     out.push_str("</section>\n");
     out
@@ -1269,9 +1374,14 @@ window.__ide = (function () {
       elements: [].slice.call(st.querySelectorAll('.el')).map(function (el) {
         return {
           id: el.getAttribute('data-id'),
+          type: el.getAttribute('data-type'),
           x: el.offsetLeft, y: el.offsetTop,
           w: el.offsetWidth, h: el.offsetHeight,
-          text: (el.textContent || '').slice(0, 24),
+          // 图片元素没有 textContent，用 alt 当描述（调试 / 读回都用得上）
+          text: (el.textContent || (function () {
+            var im = el.querySelector && el.querySelector('img');
+            return im ? (im.getAttribute('alt') || '') : '';
+          })() || '').slice(0, 24),
         };
       }),
     };
@@ -1368,6 +1478,8 @@ window.__ide = (function () {
       sx: e.clientX, sy: e.clientY,
       x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight,
       el: el, cur: null,
+      // 图片元素记下来：角柄缩放**默认等比**（按住 Shift 放开）；普通元素相反
+      isImg: el.getAttribute('data-type') === 'image',
       tx: targets.xs, ty: targets.ys,
       thresh: SNAP_PX / scale,
     };
@@ -1409,6 +1521,37 @@ window.__ide = (function () {
         var bs = bestSnap([y + h], drag.ty, drag.thresh);
         if (bs) { h += bs.d; gy = bs; }
       }
+
+      // ── 等比缩放（Q2）──
+      // 角柄：图片默认等比（Shift 放开）；普通元素反之（Shift 等比）
+      // 边柄：自由；Shift 等比（以对边为锚点、另一轴居中）
+      var corner = d.length === 2;
+      var wantAspect = corner
+        ? (drag.isImg ? !e.shiftKey : e.shiftKey)
+        : e.shiftKey;
+      if (wantAspect && drag.w > 0 && drag.h > 0) {
+        var ratio = drag.w / drag.h;
+        // 哪根轴推动（位移大的那边主导）
+        var horiz = d.indexOf('w') >= 0 || d.indexOf('e') >= 0;
+        var vert = d.indexOf('n') >= 0 || d.indexOf('s') >= 0;
+        var wDrives = horiz && (!vert || Math.abs(dx) >= Math.abs(dy));
+        if (wDrives) {
+          h = w / ratio;
+        } else {
+          w = h * ratio;
+        }
+        // 锚点：对角（角柄）或对边 + 另一轴居中（边柄）
+        var ax, ay, anchorX = 0, anchorY = 0;
+        if (d.indexOf('w') >= 0) { ax = drag.x + drag.w; anchorX = 1; }
+        else if (d.indexOf('e') >= 0) { ax = drag.x; anchorX = 0; }
+        else { anchorX = 2; }   // 没水平边：水平方向保持中心
+        if (d.indexOf('n') >= 0) { ay = drag.y + drag.h; anchorY = 1; }
+        else if (d.indexOf('s') >= 0) { ay = drag.y; anchorY = 0; }
+        else { anchorY = 2; }
+        x = anchorX === 2 ? drag.x + drag.w / 2 - w / 2 : (anchorX === 1 ? ax - w : ax);
+        y = anchorY === 2 ? drag.y + drag.h / 2 - h / 2 : (anchorY === 1 ? ay - h : ay);
+        gx = null; gy = null;   // 比例锁定时不再显示吸附参考线（避免和等比数学打架）
+      }
     }
 
     if (w < 8) { w = 8; }
@@ -1432,6 +1575,18 @@ window.__ide = (function () {
     post({ type: 'frame', id: selected, x: cur.x, y: cur.y, w: cur.w, h: cur.h });
     drawSelection();
   }
+
+  // Delete / Backspace 删除选中的元素（只在页面里选中了元素时；输入框在 GPUI 那边，不冲突）
+  window.addEventListener('keydown', function (e) {
+    if (!selected) return;
+    var k = e.key;
+    if ((k === 'Delete' || k === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      post({ type: 'delete', id: selected });
+      selected = null;
+      drawSelection();
+    }
+  });
 
   var panDrag = null;
 
@@ -2526,5 +2681,190 @@ mod theme_mode_tests {
         assert!(html.contains("crispScale") && shell.contains("crispScale"));
         assert!(!shell.contains("setCrisp"));
         let _ = Theme::default();
+    }
+}
+
+#[cfg(test)]
+mod image_render_tests {
+    use super::{esc_attr, img_uri, slide_html};
+    use crate::model::{Deck, Element, Frame, Props, StyleMap};
+    use std::sync::Arc;
+
+    fn deck_with_image(src: &str, alt: &str, fit: &str) -> Deck {
+        let mut deck = Deck::default();
+        deck.assets.insert(
+            "9f2c1a4b7d0e5f38".into(),
+            Arc::from("data:image/png;base64,QUJD"),
+        );
+        deck.slides = vec![crate::model::make_slide("content", "s1", "标题", "正文")];
+        deck.slides[0].elements.push(Element {
+            id: "s1-x9".into(),
+            frame: Frame { x: 10.0, y: 20.0, w: 300.0, h: 200.0, rot: 0.0 },
+            props: Props::Image {
+                src: src.into(),
+                alt: alt.into(),
+                fit: fit.into(),
+                radius: 12.0,
+                pos: "50% 30%".into(),
+                nat: vec![640.0, 360.0],
+            },
+            style: StyleMap::new(),
+            classes: Vec::new(),
+            step: 0,
+            focusable: false,
+            step_effect: String::new(),
+            action: None,
+            focus_group: String::new(),
+            hover_group: String::new(),
+            foldable: None,
+            states: None,
+            transition: None,
+        });
+        deck
+    }
+
+    #[test]
+    fn image_element_renders_inline_data_uri() {
+        let deck = deck_with_image("asset:9f2c1a4b7d0e5f38", "架构图", "cover");
+        let html = slide_html(&deck, &deck.slides[0]);
+        // 元素类与 data-type（IDE_JS 靠它判断等比缩放）
+        assert!(html.contains("el el-image e-s1-x9"), "{html}");
+        assert!(html.contains("data-type=\"image\""));
+        // 尺寸/圆角/两个 CSS 变量（object-fit / object-position）
+        assert!(html.contains("border-radius:12px;--img-fit:cover;--img-pos:50% 30%;"));
+        // 图片本体：data URI + 无障碍 + 禁止原生拖拽
+        assert!(html.contains("src=\"data:image/png;base64,QUJD\""));
+        assert!(html.contains("alt=\"架构图\""));
+        assert!(html.contains("draggable=\"false\""));
+        // BASE_CSS 里有 object-fit/pointer-events 规则（BASE_CSS 在 head 里，不在 slide_html 输出里）
+        let css = super::BASE_CSS;
+        assert!(css.contains("object-fit:var(--img-fit,contain)"));
+        assert!(css.contains("pointer-events:none;user-select:none;-webkit-user-drag:none"));
+        assert!(css.contains(".el-image-miss{"));
+        // 绝不把 SVG 内容内联进 DOM：这里只允许 <img>
+        assert!(!html.contains("<svg"));
+    }
+
+    #[test]
+    fn image_data_uri_src_passes_through_and_alt_is_attr_escaped() {
+        let deck = deck_with_image(
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "a\"b'c<d>e&f",
+            "fill",
+        );
+        let html = slide_html(&deck, &deck.slides[0]);
+        assert!(html.contains("src=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\""));
+        // alt 里的引号/尖括号必须转义（否则破属性 = XSS 面）
+        assert!(html.contains("alt=\"a&quot;b&#39;c&lt;d&gt;e&amp;f\""), "{html}");
+        assert!(html.contains("--img-fit:fill;"));
+        assert_eq!(esc_attr("a\"b"), "a&quot;b");
+    }
+
+    #[test]
+    fn missing_asset_renders_placeholder_not_blank() {
+        let deck = deck_with_image("asset:0000000000000000", "缺的图", "contain");
+        let html = slide_html(&deck, &deck.slides[0]);
+        assert!(html.contains("el-image-miss"), "{html}");
+        assert!(html.contains("图片缺失"));
+        assert!(html.contains("缺的图"));
+        assert!(!html.contains("<img"));
+        // img_uri 的三条分支
+        assert!(img_uri(&deck, "asset:9f2c1a4b7d0e5f38").is_some());
+        assert!(img_uri(&deck, "asset:0000000000000000").is_none());
+        assert!(img_uri(&deck, "data:image/gif;base64,AAA").is_some());
+        assert!(img_uri(&deck, "assets/x.png").is_none());
+    }
+
+    #[test]
+    fn animated_svg_is_inlined_but_static_svg_stays_img() {
+        use base64::Engine;
+        let enc = |t: &str| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(t)
+            )
+        };
+        let anim = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" width="10" height="10"><rect width="10" height="10" fill="#0af"><animate attributeName="x" values="0;5;0" dur="1s" repeatCount="indefinite"/></rect></svg>"##;
+        let still = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#0af"/></svg>"##;
+
+        // 动画 SVG → 内联进 DOM（WebKit 不会在 <img> 里播 SMIL）
+        let mut d1 = deck_with_image(&enc(anim), "动图", "cover");
+        d1.slides[0].elements[1].props = crate::model::Props::Image {
+            src: enc(anim),
+            alt: "动图".into(),
+            fit: "cover".into(),
+            radius: 0.0,
+            pos: "50% 50%".into(),
+            nat: vec![10.0, 10.0],
+        };
+        let html = slide_html(&d1, &d1.slides[0]);
+        assert!(html.contains("<svg xmlns="), "动画 SVG 应该内联：{html}");
+        assert!(html.contains("preserveAspectRatio=\"xMidYMid slice\""), "{html}");
+        assert!(html.contains("aria-label=\"动图\""), "{html}");
+        assert!(!html.contains("<img"), "内联后不该再有 img");
+
+        // 静态 SVG → 仍然走 <img>（零改动）
+        let mut d2 = deck_with_image(&enc(still), "静图", "contain");
+        d2.slides[0].elements[1].props = crate::model::Props::Image {
+            src: enc(still),
+            alt: "静图".into(),
+            fit: "contain".into(),
+            radius: 0.0,
+            pos: "50% 50%".into(),
+            nat: vec![10.0, 10.0],
+        };
+        let html2 = slide_html(&d2, &d2.slides[0]);
+        assert!(html2.contains("<img src=\"data:image/svg+xml;base64,"), "{html2}");
+        assert!(!html2.contains("<svg xmlns="), "静态 SVG 不该内联");
+
+        // 带脚本的动画 SVG → 不清洗不过 → 退回 <img>（不把脚本注进 DOM）
+        let evil = r##"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect><animate attributeName="x" values="0;1" dur="1s"/></rect></svg>"##;
+        let mut d3 = deck_with_image(&enc(still), "坏图", "contain");
+        d3.slides[0].elements[1].props = crate::model::Props::Image {
+            src: enc(evil),
+            alt: "坏图".into(),
+            fit: "contain".into(),
+            radius: 0.0,
+            pos: "50% 50%".into(),
+            nat: vec![10.0, 10.0],
+        };
+        let html3 = slide_html(&d3, &d3.slides[0]);
+        assert!(!html3.contains("<script>alert"), "脚本不能进 DOM");
+        assert!(html3.contains("<img src=\"data:image/svg+xml;base64,"), "应退回 img");
+    }
+
+    #[test]
+    fn page_budget_falls_back_to_placeholder() {
+        // 一张超预算的图 → 后续图片渲染成占位框（不静默产出巨无霸 HTML）
+        let mut deck = deck_with_image("asset:9f2c1a4b7d0e5f38", "图", "contain");
+        let big = format!("data:image/png;base64,{}", "A".repeat(crate::model::IMG_PAGE_BUDGET));
+        deck.assets.insert("1111222233334444".into(), Arc::from(big.as_str()));
+        deck.slides[0].elements.push(Element {
+            id: "s1-x10".into(),
+            frame: Frame { x: 0.0, y: 0.0, w: 100.0, h: 100.0, rot: 0.0 },
+            props: Props::Image {
+                src: "asset:1111222233334444".into(),
+                alt: String::new(),
+                fit: "contain".into(),
+                radius: 0.0,
+                pos: "50% 50%".into(),
+                nat: Vec::new(),
+            },
+            style: StyleMap::new(),
+            classes: Vec::new(),
+            step: 0,
+            focusable: false,
+            step_effect: String::new(),
+            action: None,
+            focus_group: String::new(),
+            hover_group: String::new(),
+            foldable: None,
+            states: None,
+            transition: None,
+        });
+        let html = slide_html(&deck, &deck.slides[0]);
+        assert!(html.contains("超出单页 12 MB 预算"), "{html}");
+        // 小图（前面的元素）仍然正常渲染
+        assert!(html.contains("src=\"data:image/png;base64,QUJD\""));
     }
 }

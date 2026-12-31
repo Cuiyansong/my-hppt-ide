@@ -282,7 +282,8 @@ outline_from_deck_roundtrip, deck_outline_field_roundtrips_json}`、`ops_tests::
 
 | 文件 | 职责 | 行数 |
 | --- | --- | --- |
-| `src/model.rs` | JSON 模型（Deck / Slide / Element）、3 种版式生成器、`add_text`/`add_shape`、`validate()` | 475 |
+| `src/model.rs` | JSON 模型（Deck / Slide / Element）、3 种版式生成器、`add_text`/`add_shape`/`add_image`、`validate()` | 475 |
+| `src/image.rs` | 图片数据层：魔数嗅探、原始像素解析、`import_image`（读进 `deck.assets`）、`prune_assets` | — |
 | `src/render.rs` | JSON → 规范 HTML（类规则）；主题 CSS 变量；**预览壳 + 页内编辑层 JS（IPC / 拖拽 / 缩放 / 吸附参考线）**；单文件导出文档 | 574 |
 | `src/store.rs` | `decks/deck.hppt.json` 与 `decks/export.html` 的读写 + 载入校验 | 53 |
 | `src/main.rs` | 应用壳 + IPC 处理 + 选中元素面板（删除 / 层级）+ 样式脚本控制台 | 780 |
@@ -507,6 +508,55 @@ flex 居中后单行、多行、带 padding 的卡片内文字都自动居中；
 - `props.type = "table"`：`{ header, rows, size, stripe }` → 渲染 `el-table > table > thead/tbody`
 - `theme.vars`：额外 CSS 变量（名字不带 `--`）→ `:root{--x:…}`；`theme.light.vars` 覆盖明暗两套
 - 这两项是为「把参考样例 1:1 还原成 schema」而加的：见 [`bench/reference-schema.md`](../bench/reference-schema.md)
+
+## WebView 重载与 IPC（`hppt://` 自定义协议）
+
+**别把页面写进临时文件再 `file://` 加载** —— 那会让 wry 的 IPC 静默失效：
+
+wry 0.57 在 macOS 上把「页面 URL」当作 IPC `Request` 的 URI，而 `http::Uri` 解析
+`file:///…` 会失败（`invalid format`）→ `Request::builder().uri()` 出错 → `ipc_handler`
+**一次都不会被调到**。页面照样能渲染、`window.__ide` 也还在，但 `select` / `frame`
+消息全丢 —— 表现就是「③ 预览回到 ② 工程后，图片和卡片都拖不动、改不了大小」。
+（`with_html` 首屏是 `about:blank`，`http::Uri` 认，所以启动时是好的，问题只在重载后暴露。）
+
+现在整套页面走**自定义协议**：
+
+```rust
+.with_custom_protocol("hppt".into(), move |_id, _req| { /* 从 App::shell_slot 取 HTML */ })
+// 重载：doc_url_for(n, anchor) → "hppt://app/doc/2.html"（合法 URI，IPC 正常）
+```
+
+- 内容放在 `App::shell_slot: Arc<Mutex<String>>`，协议处理器直接取（不再写临时文件）。
+- 路径带自增编号 `n`：同一个 URL 只差 `#anchor` 时 WebKit 会当成「同文档片段导航」而不重载。
+- 单测 `ops_tests::reload_url_must_be_ipc_compatible` 两头守着：新 URL 必须被 `http::Uri` 接受，
+  同时 `file://` 必须仍被拒（避免这个坑悄悄回来）。
+
+## 图片元素（`type: "image"` + `deck.assets`）
+
+- **工程仍是单文件**：图片字节以 `data:image/<mime>;base64,…` 直接存在 `deck.hppt.json` 的顶层
+  `assets` 表里（键 = 内容 sha256 前 16 位 hex），元素只写 `"src": "asset:<hash16>"`。
+  所以搬移/发送/提 PR 只要拿 `.hppt.json`，**不会丢图**；导出天然是单文件。
+- 元素：`{ type:"image", src, alt, fit, radius, pos, nat }` → 渲染 `.el.el-image > img`（`object-fit` 走 `--img-fit`）。
+  几何仍是 `frame` → **拖动/缩放/旋转/吸附/步骤/折叠/点击行为全部复用**。
+- 插入：画布工具栏 `＋元素 ▾ → 图片…`、下方面板「加元素 → 图片」、菜单「文件 → 插入图片…」（`⌘⇧I`）；
+  原生文件选择器支持**多选**；扩展名与魔数**双校验**（拒「改名成 .png 的 SVG/HTML」），SVG 拒 `<script>` / `<!ENTITY`。
+- 大小 / 位置：角柄对图片**默认等比**（按住 Shift 放开），边柄自由；下方面板 `X/Y/W/H` 可用，
+  图片默认**锁定比例**（改 `W` 自动改 `H`）；另有「适应/填充/拉伸」「适应画布」「填充画布」「还原比例」。
+- 限额：单张原图 5 MB、单页内联 12 MB、`assets` ≤ 64 条。超限：导入直接拒；渲染成虚线占位框 + 状态栏警告。
+- 安全：**静态图一律 `<img>`**（`<img>` 里的 SVG 不跑脚本、不加载外链）；**动画 SVG（SMIL）是唯一例外**——
+  先清洗（拒 `<script>` / `<foreignObject>` / `<style>` / `on*=` / `javascript:` / 外链）再内联成 `<svg>`，
+  并给内部 `id` 加 `e-{元素id}-` 前缀、按 `fit` 写 `preserveAspectRatio`。**为什么必须内联**：
+  WebKit 在「URL 加载的文档」里不播 `<img>` 里的 SMIL —— ② 工程（`with_html`/about:blank）能动、③ 预览不动，
+  就是这件事；内联后两端都动（`check_image.py` 有断言，`bench/checks/check_image.py` 的动画 SVG 那 7 项）；
+  `src` 只允许 `asset:<16hex>` 或 `data:image/<白名单mime>;base64,…`（路径 / `http(s)` / `file:` / `javascript:` 全拒）。
+- **喂大模型时整张 `assets` 表被结构性剔除**（`build_chat_context` 不遍历它），上下文里只有
+  `asset:9f2c1a4b… png 1600×900 2.4 MB` 这种短标签；`build_messages` 还带一道「出现 `base64,` 就丢段」的兜底自检。
+- ops：`set_element` 的 `src` / `add_element type=image` 的 `src` **只能引用 `assets` 里已有的 hash**
+  —— AI 只能把已有图片挂到别的元素上，**不能凭空造图**、也不能写 base64。
+- 保存时 `image::prune_assets()` 清掉未被引用的条目（改图/删元素后不留死重量）。
+- 已知限制：GIF 动画不受 CSS 控制（reduced-motion 关不掉）；位图放大会糊；
+  「概要 → 重新生成工程」会丢图片元素（字节仍在 `assets` 里）。
+- 详细规范：[`docs/deck-schema.md`](../docs/deck-schema.md) §2.18；设计：[`design/designs/image-element-design.md`](../design/designs/image-element-design.md)。
 
 ## 右侧面板：AI Chat
 

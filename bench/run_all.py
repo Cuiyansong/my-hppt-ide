@@ -26,6 +26,7 @@ GENERATORS = [
     ("生成步骤基准 deck", DECKS_DIR / "build_steps_deck.py"),
     ("生成交互基准 deck", DECKS_DIR / "build_s5_deck.py"),
     ("生成点击顺序 / hover deck", DECKS_DIR / "build_interact_deck.py"),
+    ("生成图片基准 deck（png/svg/gif + 悬空版 + 性能版）", DECKS_DIR / "build_image_deck.py"),
 ]
 
 # 需要导出的 deck：（deck json → 导出 HTML），路径相对 bench/
@@ -35,6 +36,10 @@ EXPORTS = [
     ("build/steps.hppt.json", "build/steps.export.html"),
     ("build/s5.hppt.json", "build/s5.export.html"),
     ("feature/interaction/interact.hppt.json", "feature/interaction/interact.export.html"),
+    ("build/image.hppt.json", "build/image.export.html"),
+    # 悬空 asset 的坏数据（过不了 validate）→ 用 --no-validate 渲染，验「占位框而不是崩」
+    ("build/image-dangling.hppt.json", "build/image-dangling.export.html", ["--no-validate"]),
+    ("build/image-perf.hppt.json", "build/image-perf.export.html"),
 ]
 
 # 检查：脚本 → 报告文件（reports/ 下）
@@ -53,6 +58,7 @@ CHECKS = [
     ("chrome / 渐变与参考对齐", "check_chrome.py", "report-chrome.md"),
     ("目录页 goto 跳转落点", "check_goto.py", "report-goto.md"),
     ("外观方案（配色 + 样式覆盖）", "check_scheme.py", "report-scheme.md"),
+    ("图片元素（渲染 / 安全 / 单文件 / 等比缩放 / 性能）", "check_image.py", "report-image.md"),
 ]
 
 
@@ -124,8 +130,10 @@ def main() -> int:
     # ── 3. 重新导出全部基准 deck ──
     print("③ 重新导出基准 HTML（防止用旧产物比对）")
     print("  · 其余 deck → bench/build/，interact → bench/feature/interaction/")
-    for src, dst in EXPORTS:
-        code, out, dt = run([str(EXPORT_BIN), str(HERE / src), str(HERE / dst)], env=env)
+    for item in EXPORTS:
+        src, dst = item[0], item[1]
+        extra = item[2] if len(item) > 2 else []
+        code, out, dt = run([str(EXPORT_BIN), *extra, str(HERE / src), str(HERE / dst)], env=env)
         ok = code == 0
         print(f"  {'✅' if ok else '❌'} {src:<40} → {dst:<46} {tail(out, 1)[:30]}")
         results.append((f"导出 · {src}", ok, dt, tail(out, 2) if not ok else ""))

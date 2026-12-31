@@ -187,6 +187,31 @@ python3 bench/app/check_flow.py     # 不在 run_all 里：需要 --features dri
 走「① 概要 → ② 工程 → ③ 预览导出」全链路（阶段条/画布工具栏/菜单新建/生成演示落盘/预览导出/返回编辑），
 断言关键控件与 `decks/*.hppt.json` 产物。
 
+## 图片元素（check_image.py）
+
+```bash
+python3 bench/checks/check_image.py   # → bench/reports/report-image.md（24/24）
+```
+
+图片基准 deck 三页：带透明的 PNG、**含 `<script>alert()</script>` 的 SVG**、2 帧 GIF（另有同图复用 5 次、
+`data:` 内联形态、以及用 `hppt-export --no-validate` 导出的「悬空 asset」坏数据版 + 4MB 噪声图性能版）。
+
+它挡的是这几类问题：
+
+- **导出必须是单文件**：所有 `img.src` 都以 `data:` 开头（没有外链 / 磁盘路径）
+- **A1 安全**：含脚本的 SVG 走 `<img>` 不执行（把导出 HTML `document.write` 进 iframe，写之前劫持 `alert`；
+  页面里 `<svg>` 元素数 = 0 —— 绝不把 SVG 内容内联进 DOM）
+- **A3 渲染**：`object-fit` 三态落计算样式、`pointer-events:none`、`draggable=false`、圆角落到 img
+- **兜底**：悬空 asset 渲染成占位框（不空白不崩），其它图片照常
+- **编辑态等比**：角柄拖拽默认等比（误差 < 1%）、按 Shift 放开、边柄只改单边
+- **A2 性能**：一页含 4MB 图，`apply()` 20 次 P95 < 150ms（单独一趟 Chrome，不开虚拟时钟，实测 19.6–53ms）
+- **动画 SVG（SMIL）**：`image-anim.hppt.json` 单独一基准 —— 断言它**内联成 `<svg>`**（不是 `<img>`）、
+  内部 id 加了 `e-{元素id}-` 前缀、按 `fit` 写了 `preserveAspectRatio`、`pointer-events:none`、`alt` 变 `aria-label`，
+  以及**直接打开导出件在两个时间点截图，画面必须变**（SMIL 真的在播）。为什么必须内联：
+  WebKit 在 URL 加载的文档里不播 `<img>` 里的 SMIL（③ 预览就是 URL 加载的文档）
+
+桌面侧另有 `bench/app/check_image_ui.py`（5 项：`＋元素 ▾ → 图片…`、活面板「加元素」行的图片按钮）。
+
 ## 逐页还原（S7）
 
 `bench/build/reference.hppt.json` 是「参考样例 → 我们的 schema」的完整还原（25 页 / 324 元素）：
@@ -238,6 +263,9 @@ python3 bench/checks/check_edit.py      # 6 项：适应窗口/100%/150%/回退 
 | `feature/interaction/` | interact 的功能样例 deck + 导出 HTML + 功能说明（**纳入 git**，run_all 重写） |
 | `checks/check_*.py` | 各专项自检（步骤/自动播放/主题/交互/点击顺序/留边/目录/chrome/goto/外观/编辑层） |
 | `app/check_flow.py` | GPUI 桌面「概要→工程→预览导出」驱动回归（**手动跑**，需 `--features driver`） |
+| `app/check_image_ui.py` | 图片元素的桌面 UI 冒烟（`＋元素 ▾ → 图片…`、面板「加元素」行） |
+| `decks/build_image_deck.py` | 图片基准 deck（png / 含脚本的 svg / gif + 悬空版 + 4MB 性能版） |
+| `checks/check_image.py` | 图片元素自检（单文件 / A1 不执行脚本 / object-fit / 等比缩放 / A2 性能） |
 | `reports/report*.md` | 最近一次各检查报告（纳入 git） |
 
 ### 目录面板（只列章节 · 编号 = 章节号 + 滚动）`check_outline.py`

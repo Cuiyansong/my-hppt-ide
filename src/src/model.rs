@@ -49,6 +49,13 @@ pub struct Deck {
     /// 空字符串不序列化，旧工程文件无需迁移。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outline: String,
+    /// 图片资产表：内容哈希（sha256 前 16 位 hex）→ 完整 `data:image/<mime>;base64,…`。
+    ///
+    /// 图片字节**直接装在工程文件里**（单文件，搬移/发送不丢图）。元素用 `src:"asset:<hash>"`
+    /// 引用本表，所以元素行只有几十字节、同图天然去重、喂大模型时整表剔除即可（不必扫 base64）。
+    /// 空表不序列化 → 没有图片的老工程序列化结果一字不变。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub assets: std::collections::BTreeMap<String, std::sync::Arc<str>>,
     #[serde(default)]
     pub slides: Vec<Slide>,
 }
@@ -1018,11 +1025,62 @@ pub enum Props {
         #[serde(default)]
         stripe: bool,
     },
+    /// 图片元素：`src` 只能是 `asset:<hash>`（查 `Deck.assets`）或 `data:image/…;base64,…`。
+    /// 渲染成 `<div class="el el-image"><img …></div>`，几何仍由 `frame` 控制。
+    Image {
+        src: String,
+        /// 无障碍文本，也是图片缺失时占位框的说明
+        #[serde(default)]
+        alt: String,
+        /// `object-fit`：contain（适应，默认）/ cover（填充）/ fill（拉伸）
+        #[serde(default = "d_img_fit")]
+        fit: String,
+        /// 圆角 px（与 `Shape.radius` 同名同义；`style.border-radius` 可覆盖）
+        #[serde(default)]
+        radius: f32,
+        /// `object-position`（cover 时的取景窗口），默认居中
+        #[serde(default = "d_img_pos")]
+        pos: String,
+        /// 原始像素 `[w,h]`（可缺失）：只用于「还原比例 / 等比计算」，不参与布局
+        #[serde(default)]
+        nat: Vec<f32>,
+    },
 }
 
 fn d_tbl_size() -> f32 {
     15.0
 }
+
+fn d_img_fit() -> String {
+    "contain".into()
+}
+
+fn d_img_pos() -> String {
+    "50% 50%".into()
+}
+
+// ───────────────────────── 图片元素的限额与白名单 ─────────────────────────
+
+/// `object-fit` 可选值
+pub const IMG_FITS: &[&str] = &["contain", "cover", "fill"];
+
+/// 允许的图片 mime（写进 data URI 的那个子类型；与 `img_ext` 一一对应）
+pub const IMG_MIMES: &[&str] = &["png", "jpeg", "gif", "svg+xml", "webp", "avif", "bmp"];
+
+/// 允许的图片扩展名（嗅探结果用的扩展名）
+pub const IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "bmp"];
+
+/// 单张图片原始字节上限（Q4：5 MB）
+pub const IMG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 单条 data URI 字符上限（5MB × 1.333 + 前缀 ≈ 7MB，留余量到 8MB）
+pub const IMG_MAX_INLINE_CHARS: usize = 8_000_000;
+
+/// 单页图片内联字节预算（Q4：12 MB）—— 超过就渲染占位框 + 警告
+pub const IMG_PAGE_BUDGET: usize = 12_000_000;
+
+/// `Deck.assets` 条目数上限
+pub const IMG_MAX_ASSETS: usize = 64;
 
 // ───────────────────────────── 默认值 ─────────────────────────────
 
@@ -1097,6 +1155,7 @@ impl Default for Deck {
             transition: Transition::default(),
             autoplay: Autoplay::default(),
             outline: String::new(),
+            assets: std::collections::BTreeMap::new(),
             slides: Vec::new(),
         }
     }
@@ -1530,6 +1589,37 @@ impl Slide {
         id
     }
 
+    /// 新增图片元素：`src` 为 `asset:<hash>`（或 `data:`），`nat` 为原始像素（可空）。
+    ///
+    /// 初始框由 [`image_default_frame`] 算：等比、不超画布 60%、居中、小图不放大。
+    pub fn add_image(&mut self, src: String, alt: String, nat: Vec<f32>, w: f32, h: f32) -> String {
+        let id = self.next_element_id();
+        self.elements.push(Element {
+            id: id.clone(),
+            style: StyleMap::new(),
+            classes: Vec::new(),
+            step: 0,
+            focusable: false,
+            step_effect: String::new(),
+            action: None,
+            focus_group: String::new(),
+            hover_group: String::new(),
+            foldable: None,
+            states: None,
+            transition: None,
+            frame: image_default_frame(&nat, w, h),
+            props: Props::Image {
+                src,
+                alt,
+                fit: d_img_fit(),
+                radius: 0.0,
+                pos: d_img_pos(),
+                nat,
+            },
+        });
+        id
+    }
+
     /// 新增表格元素（2 列 × 2 行，首行作表头；错开摆放）
     pub fn add_table(&mut self) -> String {
         let id = self.next_element_id();
@@ -1769,6 +1859,8 @@ impl Deck {
                     Props::Text { size, .. } => *size = r(*size * k).clamp(6.0, 400.0),
                     Props::Shape { radius, .. } => *radius = r(*radius * k).max(0.0),
                     Props::Table { size, .. } => *size = r(*size * k).clamp(8.0, 40.0),
+                    // 图片：圆角跟着缩放，`nat`（原始像素）不跟着变（它是图的真相）
+                    Props::Image { radius, .. } => *radius = r(*radius * k).clamp(0.0, 999.0),
                 }
             }
         }
@@ -2517,6 +2609,105 @@ pub fn valid_fill(v: &str) -> bool {
         && valid_style_value(v)
 }
 
+/// 图片初始框：等比、不超画布 60%、居中、小图不放大（1:1 像素）。
+///
+/// `nat` 缺失（或非法）时退化成 640×360（16:9）。
+pub fn image_default_frame(nat: &[f32], canvas_w: f32, canvas_h: f32) -> Frame {
+    let (nw, nh) = if nat.len() == 2 && nat[0] > 0.0 && nat[1] > 0.0 && nat[0].is_finite() && nat[1].is_finite() {
+        (nat[0], nat[1])
+    } else {
+        (640.0, 360.0)
+    };
+    let maxw = canvas_w * 0.6;
+    let maxh = canvas_h * 0.6;
+    let k = (maxw / nw).min(maxh / nh).min(1.0);
+    let mut w = (nw * k).round().max(1.0);
+    let mut h = (nh * k).round().max(1.0);
+    // 下限 120px（保比例：两边同步放大到最长边 ≥ 120）
+    let min_side = 120.0;
+    if w.max(h) < min_side {
+        let up = min_side / w.max(h);
+        w = (w * up).round().max(1.0);
+        h = (h * up).round().max(1.0);
+    }
+    // 不超出画布
+    w = w.min(canvas_w.round().max(1.0));
+    h = h.min(canvas_h.round().max(1.0));
+    Frame {
+        x: ((canvas_w - w) / 2.0).round().max(0.0),
+        y: ((canvas_h - h) / 2.0).round().max(0.0),
+        w,
+        h,
+        rot: 0.0,
+    }
+}
+
+/// 图片 `src` 的合法性（需配合 `deck.assets` 查表）：
+///
+/// * `asset:<16 位小写 hex>` → 必须已在 `assets` 里（悬空 = 错）
+/// * `data:image/<白名单 mime>;base64,…` → 长度 ≤ [`IMG_MAX_INLINE_CHARS`]
+///
+/// 其它一律非法（不接受路径、http(s)、file:、javascript:）。
+pub fn valid_image_src(src: &str, assets: &std::collections::BTreeMap<String, std::sync::Arc<str>>) -> bool {
+    let s = src.trim();
+    if let Some(key) = s.strip_prefix("asset:") {
+        return valid_asset_key(key) && assets.contains_key(key);
+    }
+    valid_image_data_uri(s)
+}
+
+/// `data:image/<白名单 mime>;base64,…` 形态（不看表）
+pub fn valid_image_data_uri(s: &str) -> bool {
+    if s.len() > IMG_MAX_INLINE_CHARS {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix("data:image/") else {
+        return false;
+    };
+    let Some(mime_end) = rest.find(';') else {
+        return false;
+    };
+    let mime = &rest[..mime_end];
+    if !IMG_MIMES.contains(&mime) {
+        return false;
+    }
+    let tail = &rest[mime_end + 1..];
+    match tail.strip_prefix("base64,") {
+        Some(b) => !b.is_empty(),
+        None => false,
+    }
+}
+
+/// `Deck.assets` 的键：16 位小写 hex（ sha256 前 16 位）
+pub fn valid_asset_key(k: &str) -> bool {
+    k.len() == 16 && k.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+/// `object-position` 值：1–2 个 token，每个是关键词或「数字+（%|px）」（或裸数字 0）
+pub fn valid_img_pos(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty() || t.len() > 40 {
+        return false;
+    }
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    if toks.is_empty() || toks.len() > 2 {
+        return false;
+    }
+    toks.iter().all(|tok| {
+        matches!(*tok, "left" | "right" | "top" | "bottom" | "center" | "0")
+            || (tok.ends_with('%') || tok.ends_with("px"))
+                && {
+                    let num = tok
+                        .strip_suffix('%')
+                        .or_else(|| tok.strip_suffix("px"))
+                        .unwrap_or("");
+                    !num.is_empty()
+                        && num.strip_prefix('-').unwrap_or(num).chars().all(|c| c.is_ascii_digit() || c == '.')
+                        && num.parse::<f32>().is_ok()
+                }
+    })
+}
+
 /// 类名：小写字母/数字/连字符，首字符不能是连字符，≤32 字符
 pub fn valid_class_name(n: &str) -> bool {
     !n.is_empty()
@@ -2598,6 +2789,24 @@ pub fn validate(deck: &Deck) -> Vec<String> {
         errs.push("概要里有非法字符（NUL）".to_string());
     }
 
+    // 图片资产表：键 = 16 位小写 hex，值 = 白名单 mime 的 data URI（长度受限）
+    if deck.assets.len() > IMG_MAX_ASSETS {
+        errs.push(format!(
+            "assets 里图片太多（{} 张，上限 {IMG_MAX_ASSETS}）",
+            deck.assets.len()
+        ));
+    }
+    for (key, uri) in &deck.assets {
+        if !valid_asset_key(key) {
+            errs.push(format!("assets 的键 {key:?} 必须是 16 位小写十六进制"));
+        } else if !valid_image_data_uri(uri) {
+            errs.push(format!(
+                "assets[{key}] 必须是 data:image/<{}>;base64,… 且 ≤ {IMG_MAX_INLINE_CHARS} 字符",
+                IMG_MIMES.join("|")
+            ));
+        }
+    }
+
     let mut slide_ids = std::collections::HashSet::new();
     let mut el_ids = std::collections::HashSet::new();
 
@@ -2644,6 +2853,45 @@ pub fn validate(deck: &Deck) -> Vec<String> {
                             "{}：填充 {fill:?} 必须是 #rrggbb / var(--x) / *-gradient(...)",
                             el.id
                         ));
+                    }
+                }
+                Props::Image {
+                    src,
+                    alt,
+                    fit,
+                    radius,
+                    pos,
+                    nat,
+                } => {
+                    if !valid_image_src(src, &deck.assets) {
+                        let short: String = src.chars().take(48).collect();
+                        errs.push(format!(
+                            "{}：图片 src {short:?} 只能是 asset:<16位hex>（且已在 assets 里）或 data:image/<mime>;base64,…",
+                            el.id
+                        ));
+                    }
+                    if alt.chars().count() > 200 {
+                        errs.push(format!("{}：图片 alt 超过 200 字符", el.id));
+                    }
+                    if !IMG_FITS.contains(&fit.as_str()) {
+                        errs.push(format!(
+                            "{}：图片 fit {fit:?} 必须是 contain/cover/fill 之一",
+                            el.id
+                        ));
+                    }
+                    if !(0.0..=999.0).contains(radius) {
+                        errs.push(format!("{}：图片圆角 {radius} 超出 0–999", el.id));
+                    }
+                    if !valid_img_pos(pos) {
+                        errs.push(format!(
+                            "{}：图片 pos {pos:?} 必须是 1–2 个关键词或「数字+%/px」（如 50% 50%）",
+                            el.id
+                        ));
+                    }
+                    if !nat.is_empty()
+                        && (nat.len() != 2 || nat[0] <= 0.0 || nat[1] <= 0.0 || !nat[0].is_finite() || !nat[1].is_finite())
+                    {
+                        errs.push(format!("{}：图片 nat 必须为空或 [w,h] 且两值都 > 0", el.id));
                     }
                 }
             }
@@ -3107,6 +3355,135 @@ mod tests {
             transition: None,
         });
         assert!(validate(&d).join("；").contains("列数不一致"));
+    }
+
+    // ───────────────────────── 图片元素（image） ─────────────────────────
+
+    fn img_el(id: &str, props: Props) -> Element {
+        Element {
+            id: id.into(),
+            frame: Frame { x: 0.0, y: 0.0, w: 400.0, h: 300.0, rot: 0.0 },
+            props,
+            style: StyleMap::new(),
+            classes: Vec::new(),
+            step: 0,
+            focusable: false,
+            step_effect: String::new(),
+            action: None,
+            focus_group: String::new(),
+            hover_group: String::new(),
+            foldable: None,
+            states: None,
+            transition: None,
+        }
+    }
+
+    fn img_props(src: &str) -> Props {
+        Props::Image {
+            src: src.into(),
+            alt: String::new(),
+            fit: "contain".into(),
+            radius: 0.0,
+            pos: "50% 50%".into(),
+            nat: vec![640.0, 360.0],
+        }
+    }
+
+    #[test]
+    fn image_src_forms_are_validated() {
+        let key = "9f2c1a4b7d0e5f38";
+        let mut d = new_deck();
+        d.assets.insert(
+            key.into(),
+            std::sync::Arc::from(format!("data:image/png;base64,{}", "A".repeat(64))),
+        );
+        // 合法：asset:<已存在的 hash>
+        d.slides[1].elements.push(img_el("s2-img", img_props(&format!("asset:{key}"))));
+        assert!(validate(&d).is_empty(), "{:?}", validate(&d));
+        // 合法：data:image/<白名单 mime>;base64,…（Q3）
+        let mut d2 = new_deck();
+        d2.slides[1].elements.push(img_el(
+            "s2-img",
+            img_props(&format!("data:image/svg+xml;base64,{}", "A".repeat(16))),
+        ));
+        assert!(validate(&d2).is_empty(), "{:?}", validate(&d2));
+
+        // 各类非法 src
+        for bad in [
+            "asset:0000000000000000",            // 悬空引用
+            "assets/x.png",                     // 磁盘路径（Q1 已否决）
+            "https://example.com/a.png",        // 外链
+            "file:///tmp/a.png",                // 绝对路径
+            "javascript:alert(1)",              // 脚本
+            "data:text/html;base64,PHNjcmlwdD4=", // 非图片 mime
+            "data:image/tiff;base64,AAAA",      // 非白名单 mime
+            "data:image/png,notbase64",         // 缺 base64,
+            "data:image/png;base64,",            // 空内容
+        ] {
+            let mut dd = new_deck();
+            dd.slides[1].elements.push(img_el("s2-img", img_props(bad)));
+            let errs = validate(&dd).join("；");
+            assert!(errs.contains("图片 src"), "{bad:?} 竟然通过了：{errs}");
+        }
+
+        // 其它字段约束
+        let mut d3 = new_deck();
+        d3.assets.insert(
+            key.into(),
+            std::sync::Arc::from(format!("data:image/png;base64,{}", "A".repeat(64))),
+        );
+        d3.slides[1].elements.push(img_el(
+            "s2-img",
+            Props::Image {
+                src: format!("asset:{key}"),
+                alt: "说".repeat(201),
+                fit: "stretch".into(),
+                radius: 1000.0,
+                pos: "50% 50% 50%".into(),
+                nat: vec![-1.0, 2.0],
+            },
+        ));
+        let errs = validate(&d3).join("；");
+        assert!(errs.contains("alt 超过 200"), "{errs}");
+        assert!(errs.contains("fit"), "{errs}");
+        assert!(errs.contains("圆角"), "{errs}");
+        assert!(errs.contains("pos"), "{errs}");
+        assert!(errs.contains("nat"), "{errs}");
+
+        // assets 表的键/值也要校验
+        let mut d4 = new_deck();
+        d4.assets.insert("NOT-A-KEY".into(), std::sync::Arc::from("data:image/png;base64,AAAA"));
+        d4.assets.insert("0123456789abcdef".into(), std::sync::Arc::from("data:text/html;base64,AAAA"));
+        let errs = validate(&d4).join("；");
+        assert!(errs.contains("assets 的键"), "{errs}");
+        assert!(errs.contains("assets[0123456789abcdef]"), "{errs}");
+    }
+
+    #[test]
+    fn deck_without_images_serializes_without_assets_field() {
+        // 老工程零迁移：没有图片时，序列化结果里不应该出现 assets 字段
+        let d = new_deck();
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("\"assets\""), "{json}");
+        // 并且能回读
+        let back: Deck = serde_json::from_str(&json).unwrap();
+        assert!(back.assets.is_empty());
+    }
+
+    #[test]
+    fn image_pos_and_src_helpers() {
+        assert!(valid_img_pos("50% 50%"));
+        assert!(valid_img_pos("center"));
+        assert!(valid_img_pos("left top"));
+        assert!(valid_img_pos("0 100%"));
+        assert!(valid_img_pos("-12px 30%"));
+        assert!(!valid_img_pos(""));
+        assert!(!valid_img_pos("50% 50% 50%"));
+        assert!(!valid_img_pos("center;background:red"));
+        assert!(!valid_img_pos("50%%"));
+        assert!(valid_asset_key("9f2c1a4b7d0e5f38"));
+        assert!(!valid_asset_key("9F2C1A4B7D0E5F38"));
+        assert!(!valid_asset_key("9f2c"));
     }
 
     #[test]

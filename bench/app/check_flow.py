@@ -140,8 +140,9 @@ def main():
         check("进入 ①：主按钮变成「生成演示」", d.find("id:stage-primary"))
         check("① 有「导入 .md…」", d.find("id:outline-import"))
         check("① 有「撤销 AI 改动」", d.find("id:outline-undo-ai"))
-        check("① 底部「概要体检」行（模板 = 3 页 4 要点）",
-              d.find('role:button label:"概要体检：3 页 · 4 要点"'))
+        # 模板 = 7 页 10 要点（与 model::tests::outline_stats_counts_and_warns 一致）
+        check("① 底部「概要体检」行（模板 = 7 页 10 要点）",
+              d.find('role:button label:"概要体检：7 页 · 10 要点"'))
         check("① 提示概要与当前幻灯片不同步",
               d.find('role:button label:"⚠ 概要与当前幻灯片不同步，点「生成演示」才会生效"'))
         d.shot(shots / "2-outline.png")

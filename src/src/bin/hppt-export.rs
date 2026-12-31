@@ -7,6 +7,8 @@
 
 #[path = "../model.rs"]
 mod model;
+#[path = "../image.rs"]
+mod image;
 #[path = "../render.rs"]
 mod render;
 
@@ -42,6 +44,9 @@ fn main() -> ExitCode {
     // 和 GUI 里「正在查看的方案」对应的那份 HTML 一致。可放在任意位置。
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     let mut scheme: Option<String> = None;
+    // `--no-validate`：**仅供测试用** —— 跳过 validate 直接渲染，
+    // 用来验证「坏数据也渲染成占位框而不是崩/空白」（例如悬空 asset 引用、超预算图）。
+    let mut no_validate = false;
     let mut i = 0;
     while i < argv.len() {
         if argv[i] == "--scheme" && i + 1 < argv.len() {
@@ -49,6 +54,9 @@ fn main() -> ExitCode {
             argv.drain(i..i + 2);
         } else if let Some(v) = argv[i].strip_prefix("--scheme=") {
             scheme = Some(v.to_string());
+            argv.remove(i);
+        } else if argv[i] == "--no-validate" {
+            no_validate = true;
             argv.remove(i);
         } else {
             i += 1;
@@ -127,7 +135,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let errs = model::validate(&deck);
+    let errs = if no_validate { Vec::new() } else { model::validate(&deck) };
     if !errs.is_empty() {
         eprintln!("校验未通过（{} 条）：", errs.len());
         for e in errs.iter().take(10) {

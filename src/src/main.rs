@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 mod model;
 mod render;
 mod store;
+mod image;
 
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::base::{Scrollbar, SelectableText, TextSelectionLayer};
@@ -37,7 +38,7 @@ gpui::actions!(
         ZoomFit, Zoom100, Zoom150, Ratio169, Ratio43, Shortcuts, About, ModelConfig,
         NewSlide, DeleteSlide, PrevSlide, NextSlide, TogglePreview, Undo, Redo,
         NewOutline, GenerateDeck, StageOutline, StageSchema, StagePreview,
-        AddTextElement, AddShapeElement, PromptConfig
+        AddTextElement, AddShapeElement, AddImageElement, PromptConfig
     ]
 );
 
@@ -210,8 +211,16 @@ struct App {
     el_y_input: Entity<InputState>,
     el_w_input: Entity<InputState>,
     el_h_input: Entity<InputState>,
+    /// 图片元素属性区：圆角 / ALT / 裁剪（inset 上右下左 %）
+    el_radius_input: Entity<InputState>,
+    el_alt_input: Entity<InputState>,
+    el_crop_input: Entity<InputState>,
+    /// 改 W 时是否自动联动 H（图片默认开；纯 UI 状态，**不进模型**）
+    lock_aspect: bool,
     /// 当前外观方案：切一下即写回 `theme.mode`（编辑/预览/导出都用它）
     preview_scheme: String,
+    /// 交给 webview 的整页 HTML（`hppt://` 自定义协议从这个槽位取内容）
+    shell_slot: std::sync::Arc<std::sync::Mutex<String>>,
     /// 刚切换过工程文件：需要在 render 里重建全部输入框 + 窗口标题（那边才有 Window）
     pending_load_sync: bool,
     /// 预览防抖：每次改字递增，只有最新一轮才真正刷新网页
@@ -229,7 +238,10 @@ impl App {
         // 启动路径：命令行第 1 个参数（文件或目录），否则 decks/deck.hppt.json
         let deck_path = store::resolve_start_path(std::env::args().nth(1));
         let (deck, status) = match store::load_from(&deck_path) {
-            Ok(Some(d)) => (d, format!("已打开 {}", deck_path.display())),
+            Ok(Some(d)) => {
+                let st = open_status(&d, &deck_path);
+                (d, st)
+            }
             Ok(None) => (model::new_deck(), format!("新建演示（3 页）· {}", deck_path.display())),
             Err(e) => (model::new_deck(), format!("载入失败，已新建：{e}")),
         };
@@ -239,8 +251,38 @@ impl App {
         // 页面 → Rust 走 wry 的 IPC：handler 里只把消息塞进通道，真正的处理在 GPUI task 里做
         let shell = render::preview_shell_with_scheme(&deck, current, &deck.default_scheme());
         let (tx, rx) = async_channel::unbounded::<String>();
+        let drop_tx = tx.clone();
+        // 重新装页面（③ 预览 → ② 工程）**不能**用 `file://`：
+        // wry 0.57 在 macOS 上用「页面 URL」当 IPC Request 的 URI，而 `http::Uri` 不接受 `file://`
+        // （实测 `Request::builder().uri("file:///…")` → invalid format），于是 `ipc_handler`
+        // 一次都不会被调到 —— 页面能画、`window.__ide` 也在，但 select / frame 全丢，
+        // 表现就是「预览回到编辑后拖不动、改不了大小」。改用自定义协议（合法 URI）后 IPC 才通。
+        let shell_slot: std::sync::Arc<std::sync::Mutex<String>> =
+            std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let proto_slot = shell_slot.clone();
         let builder = wry::WebViewBuilder::new()
+            .with_custom_protocol("hppt".into(), move |_id, _req| {
+                let body = proto_slot
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default()
+                    .into_bytes();
+                wry::http::Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body(std::borrow::Cow::Owned(body))
+                    .expect("构造 hppt:// 响应失败")
+            })
             .with_html(shell)
+            // 拖文件到画布 = 插入图片（T2.1）。wry 0.57 的 `DragDropEvent::Drop` 直接给**文件路径**，
+            // 所以复用同一条 IPC 通道送进 GPUI（消息体 `drop-image:<path>`），不新开通道。
+            .with_drag_drop_handler(move |ev: wry::DragDropEvent| {
+                if let wry::DragDropEvent::Drop { paths, .. } = ev {
+                    for p in paths {
+                        let _ = drop_tx.try_send(format!("drop-image:{}", p.display()));
+                    }
+                }
+                false   // 不让 webview 自己「导航到文件」
+            })
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let _ = tx.try_send(req.body().clone());
             });
@@ -343,6 +385,10 @@ impl App {
         let el_y_input = cx.new(|cx| InputState::new(window, cx).placeholder("Y"));
         let el_w_input = cx.new(|cx| InputState::new(window, cx).placeholder("W"));
         let el_h_input = cx.new(|cx| InputState::new(window, cx).placeholder("H"));
+        let el_radius_input = cx.new(|cx| InputState::new(window, cx).placeholder("圆角 px"));
+        let el_alt_input = cx.new(|cx| InputState::new(window, cx).placeholder("ALT（无障碍文本）"));
+        let el_crop_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("裁剪：上 右 下 左 %（如 0 10 0 10）"));
 
         let ai_store = store::load_store();
         let ai_config = ai_store.active().clone();
@@ -528,40 +574,70 @@ impl App {
             subs.push(cx.subscribe_in(
                 &el_x_input,
                 window,
-                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                |this: &mut Self, state, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         let v = state.read(cx).value().to_string();
-                        this.apply_el_frame(0, v, cx);
+                        this.apply_el_frame(0, v, window, cx);
                     }
                 },
             ));
             subs.push(cx.subscribe_in(
                 &el_y_input,
                 window,
-                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                |this: &mut Self, state, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         let v = state.read(cx).value().to_string();
-                        this.apply_el_frame(1, v, cx);
+                        this.apply_el_frame(1, v, window, cx);
                     }
                 },
             ));
             subs.push(cx.subscribe_in(
                 &el_w_input,
                 window,
-                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                |this: &mut Self, state, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         let v = state.read(cx).value().to_string();
-                        this.apply_el_frame(2, v, cx);
+                        this.apply_el_frame(2, v, window, cx);
                     }
                 },
             ));
             subs.push(cx.subscribe_in(
                 &el_h_input,
                 window,
+                |this: &mut Self, state, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_el_frame(3, v, window, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_radius_input,
+                window,
                 |this: &mut Self, state, ev: &InputEvent, _window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         let v = state.read(cx).value().to_string();
-                        this.apply_el_frame(3, v, cx);
+                        this.apply_image_radius(v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_alt_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_image_alt(v, cx);
+                    }
+                },
+            ));
+            subs.push(cx.subscribe_in(
+                &el_crop_input,
+                window,
+                |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let v = state.read(cx).value().to_string();
+                        this.apply_image_crop(v, cx);
                     }
                 },
             ));
@@ -622,6 +698,10 @@ impl App {
                 el_y_input,
                 el_w_input,
                 el_h_input,
+                el_radius_input,
+                el_alt_input,
+                el_crop_input,
+                lock_aspect: true,
                 cfg_base_input,
                 cfg_key_input,
                 cfg_model_input,
@@ -630,6 +710,7 @@ impl App {
                 cfg_outline_prompt_input,
                 cfg_deck_prompt_input,
                 preview_scheme,
+                shell_slot,
                 pending_load_sync: false,
                 preview_gen: 0,
                 selected: None,
@@ -671,6 +752,11 @@ impl App {
     // ───────────────────── 页面 → Rust（IPC） ─────────────────────
 
     fn on_ipc(&mut self, msg: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        // 拖入文件（不是 JSON，而是 `drop-image:<path>`）：直接走图片导入
+        if let Some(path) = msg.strip_prefix("drop-image:") {
+            self.insert_images_from(vec![std::path::PathBuf::from(path)], cx);
+            return;
+        }
         let v: serde_json::Value = match serde_json::from_str(msg) {
             Ok(v) => v,
             Err(_) => return,
@@ -687,6 +773,17 @@ impl App {
                 self.push_preview(cx);
                 // 不覆盖 status：载入失败等提示要留在状态栏里让用户看见
                 cx.notify();
+            }
+            // 画布里按 Delete / Backspace（IDE_JS 只在有选中元素时发）
+            Some("delete") => {
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !id.is_empty() && self.selected.as_deref() == Some(id.as_str()) {
+                    self.delete_selected(cx);
+                } else if !id.is_empty() {
+                    // 页面选中的与 Rust 记的不一致（少见）：按页面说的删
+                    self.selected = Some(id);
+                    self.delete_selected(cx);
+                }
             }
             Some("select") => {
                 self.selected = v
@@ -1213,7 +1310,7 @@ impl App {
     }
 
     /// 底部面板：改选中元素的几何（`idx`：0=X 1=Y 2=W 3=H）
-    fn apply_el_frame(&mut self, idx: usize, raw: String, cx: &mut Context<Self>) {
+    fn apply_el_frame(&mut self, idx: usize, raw: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else { return };
         let t = raw.trim().to_string();
         if t.is_empty() {
@@ -1228,6 +1325,22 @@ impl App {
             return;
         }
         let mut changed = false;
+        // 图片 + 锁比例：改 W 自动联动 H（反之亦然），比例取自 `nat`，缺省用当前 frame
+        let img_ratio: Option<f32> = if self.lock_aspect {
+            self.selected_element().and_then(|e| match &e.props {
+                model::Props::Image { nat, .. } => {
+                    let (nw, nh) = if nat.len() == 2 && nat[0] > 0.0 && nat[1] > 0.0 {
+                        (nat[0], nat[1])
+                    } else {
+                        (e.frame.w, e.frame.h)
+                    };
+                    (nw > 0.0 && nh > 0.0).then_some(nw / nh)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         if let Some(el) = self.selected_element_mut() {
             let f = &mut el.frame;
             let slot = match idx {
@@ -1240,6 +1353,19 @@ impl App {
             if *slot != v {
                 *slot = v;
                 changed = true;
+                if let Some(r) = img_ratio {
+                    if idx == 2 && v > 0.0 {
+                        let nh = (v / r).round().max(1.0);
+                        if f.h != nh {
+                            f.h = nh;
+                        }
+                    } else if idx == 3 && v > 0.0 {
+                        let nw = (v * r).round().max(1.0);
+                        if f.w != nw {
+                            f.w = nw;
+                        }
+                    }
+                }
             }
         }
         if !changed {
@@ -1251,9 +1377,146 @@ impl App {
         };
         self.dirty = true;
         self.status = format!("{id} → {},{}  {}×{}", fmt_num(x), fmt_num(y), fmt_num(w), fmt_num(h)).into();
+        // 联动改了另一边：把输入框同步回去（否则面板显示的是旧值）
+        self.sync_style_input(window, cx);
         // 不重跑持久化脚本（同拖拽回写帧的理由）
         self.push_preview_inner(false, cx);
         cx.notify();
+    }
+
+    /// 图片属性区：改圆角（props.radius）
+    fn apply_image_radius(&mut self, raw: String, cx: &mut Context<Self>) {
+        let t = raw.trim().to_string();
+        if t.is_empty() {
+            return;
+        }
+        let Ok(v) = t.parse::<f32>() else {
+            self.status = format!("「{t}」不是数字，圆角未改").into();
+            cx.notify();
+            return;
+        };
+        if !(0.0..=999.0).contains(&v) {
+            self.status = "圆角超出 0–999".into();
+            cx.notify();
+            return;
+        }
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Image { radius, .. } = &mut el.props {
+                if *radius != v {
+                    *radius = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.push_preview_inner(false, cx);
+            cx.notify();
+        }
+    }
+
+    /// 图片属性区：改 ALT
+    fn apply_image_alt(&mut self, raw: String, cx: &mut Context<Self>) {
+        let v: String = raw.chars().take(200).collect();
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Image { alt, .. } = &mut el.props {
+                if *alt != v {
+                    *alt = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.push_preview_inner(false, cx);
+            cx.notify();
+        }
+    }
+
+    /// 图片裁剪：`上 右 下 左` 四个 0–45 的百分数 → `style.clip-path: inset(...)`
+    ///
+    /// 空串 / 全 0 → 清掉 clip-path。裁剪只写 `style`（白名单里的 `clip-path`），**不进模型新字段**。
+    fn apply_image_crop(&mut self, raw: String, cx: &mut Context<Self>) {
+        let Some(value) = crop_inset_value(&raw) else {
+            self.status = "裁剪要写 4 个 0–45 的数字（上 右 下 左，单位 %），例如 0 10 0 10".into();
+            cx.notify();
+            return;
+        };
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            match value {
+                Some(v) => {
+                    if el.style.get("clip-path").map(|s| s.as_str()) != Some(v.as_str()) {
+                        el.style.insert("clip-path".into(), v.clone());
+                        changed = true;
+                        self.status = format!("已裁剪：{v}").into();
+                    }
+                }
+                None => {
+                    if el.style.remove("clip-path").is_some() {
+                        changed = true;
+                        self.status = "已清除裁剪".into();
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.push_preview_inner(false, cx);
+            cx.notify();
+        }
+    }
+
+    /// 图片：切换 fit（contain / cover / fill）
+    fn set_image_fit(&mut self, fit: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Image { fit: f, .. } = &mut el.props {
+                if f != fit {
+                    *f = fit.to_string();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.push_preview_inner(false, cx);
+            cx.notify();
+        }
+    }
+
+    /// 图片：还原原始比例（用 nat 把 H 拉回等比，保持 x/y/w）
+    fn reset_image_aspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Image { nat, .. } = &el.props {
+                let (nw, nh) = if nat.len() == 2 && nat[0] > 0.0 && nat[1] > 0.0 {
+                    (nat[0], nat[1])
+                } else {
+                    (el.frame.w, el.frame.h)
+                };
+                if nw > 0.0 && nh > 0.0 {
+                    let h = (el.frame.w * nh / nw).round().max(1.0);
+                    if el.frame.h != h {
+                        el.frame.h = h;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.status = format!("{id}：已还原原始比例").into();
+            self.sync_style_input(window, cx);
+            self.push_preview_inner(false, cx);
+            cx.notify();
+        } else {
+            self.status = format!("{id}：比例已经是原始的").into();
+            cx.notify();
+        }
     }
 
     // ───────────────────── 撤销 / 重做 ─────────────────────
@@ -1379,6 +1642,28 @@ impl App {
         self.el_y_input.update(cx, |s, cx| s.set_value(ny, window, cx));
         self.el_w_input.update(cx, |s, cx| s.set_value(nw, window, cx));
         self.el_h_input.update(cx, |s, cx| s.set_value(nh, window, cx));
+
+        // 图片属性区：圆角 / ALT
+        let (radius_txt, alt_txt) = match self.selected_element() {
+            Some(e) => match &e.props {
+                model::Props::Image { radius, alt, .. } => {
+                    (if *radius > 0.0 { fmt_num(*radius) } else { String::new() }, alt.clone())
+                }
+                _ => (String::new(), String::new()),
+            },
+            None => (String::new(), String::new()),
+        };
+        self.el_radius_input
+            .update(cx, |s, cx| s.set_value(radius_txt, window, cx));
+        self.el_alt_input
+            .update(cx, |s, cx| s.set_value(alt_txt, window, cx));
+        let crop_txt = self
+            .selected_element()
+            .and_then(|e| e.style.get("clip-path").cloned())
+            .map(|c| crop_text_of_inset(&c))
+            .unwrap_or_default();
+        self.el_crop_input
+            .update(cx, |s, cx| s.set_value(crop_txt, window, cx));
 
         let text = self
             .selected_element()
@@ -1509,6 +1794,334 @@ impl App {
         self.status = format!("已新增 {kind} 元素 {id}").into();
         self.push_preview(cx);
         cx.notify();
+    }
+
+    /// 插入图片（⌘⇧I / ＋元素 → 图片…）：原生选择器（**可多选**）→ 字节进 `deck.assets`
+    /// → 每个文件一个图片元素（居中、等比，第 i 张错开 16px）。
+    ///
+    /// 失败的逐条写进状态栏，**成功的照常插入**（不整体回滚）。一次 `commit_history` = 撤销全撤。
+    fn add_image_element(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("插入图片（png / jpg / gif / svg / webp / avif / bmp）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |app, _window, cx| {
+                if let Ok(Ok(Some(paths))) = picked {
+                    app.insert_images_from(paths, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 把选中的文件逐个导入为图片元素（失败逐条报原因，成功的照常插）
+    fn insert_images_from(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let slide_idx = self.current;
+        if self.deck.slides.get(slide_idx).is_none() {
+            self.status = "当前没有幻灯片，先新建一页".into();
+            cx.notify();
+            return;
+        }
+        let mut ok = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        let mut total_bytes = 0u64;
+        let mut offset = 0i32;
+        let mut no_nat = 0usize;
+        for p in &paths {
+            match image::import_image(&mut self.deck, p) {
+                Ok(img) => {
+                    let id = image::add_image_to_slide(&mut self.deck, slide_idx, &img);
+                    match id {
+                        Some(id) => {
+                            ok += 1;
+                            total_bytes += img.bytes;
+                            if img.w <= 0.0 || img.h <= 0.0 {
+                                no_nat += 1;
+                            }
+                            // 多张错开摆（跟 add_text 同一个套路）
+                            if offset > 0 {
+                                if let Some(el) = self
+                                    .deck
+                                    .slides
+                                    .get_mut(slide_idx)
+                                    .and_then(|s| s.elements.iter_mut().find(|e| e.id == id))
+                                {
+                                    el.frame.x = (el.frame.x + offset as f32).max(0.0);
+                                    el.frame.y = (el.frame.y + offset as f32).max(0.0);
+                                }
+                            }
+                            offset += 16;
+                        }
+                        None => errs.push(format!("{} 没插进去", p.display())),
+                    }
+                }
+                Err(e) => errs.push(e),
+            }
+        }
+        if ok == 0 {
+            self.status = format!("图片未插入：{}", errs.join("；")).into();
+            cx.notify();
+            return;
+        }
+        self.dirty = true;
+        let mb = total_bytes as f64 / 1024.0 / 1024.0;
+        let mut msg = format!(
+            "已插入 {ok} 张图片（共 {mb:.2} MB，工程内联共 {} 张）",
+            self.deck.assets.len()
+        );
+        if no_nat > 0 {
+            msg.push_str(&format!(" · {no_nat} 张读不到原始尺寸，已按 16:9 放置"));
+        }
+        if !errs.is_empty() {
+            msg.push_str(&format!(" · 跳过 {} 个：{}", errs.len(), errs.join("；")));
+        }
+        self.status = msg.into();
+        self.push_preview(cx);
+        cx.notify();
+    }
+
+    /// 图片属性区（下方面板，选中 image 元素时追加）
+    fn render_image_block(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (src_txt, nat_txt, bytes_txt, fit_now) = match self.selected_element() {
+            Some(e) => match &e.props {
+                model::Props::Image { src, fit, nat, .. } => {
+                    let bytes = src
+                        .trim()
+                        .strip_prefix("asset:")
+                        .and_then(|k| self.deck.assets.get(k))
+                        .map(|u| u.len() * 3 / 4)
+                        .unwrap_or(0);
+                    let nat_txt = if nat.len() == 2 {
+                        format!("{}×{}", fmt_num(nat[0]), fmt_num(nat[1]))
+                    } else {
+                        "尺寸未知".to_string()
+                    };
+                    (
+                        image::short_src(src),
+                        nat_txt,
+                        format!("{:.2} MB", bytes as f64 / 1024.0 / 1024.0),
+                        fit.clone(),
+                    )
+                }
+                _ => (String::new(), String::new(), String::new(), String::new()),
+            },
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+        let fit_btn = |id: &'static str, key: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            let active = fit_now == key;
+            Button::new(id)
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.outline())
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_image_fit(key, cx)))
+        };
+        v_flex()
+            .w_full()
+            .gap_1()
+            .pt_1()
+            .child(
+                Label::new(format!("图片 · {src_txt} · {nat_txt} · {bytes_txt}")).text_xs(),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(fit_btn("img-fit-contain", "contain", "适应", cx))
+                    .child(fit_btn("img-fit-cover", "cover", "填充", cx))
+                    .child(fit_btn("img-fit-fill", "fill", "拉伸", cx)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Label::new("圆角").text_xs())
+                            .child(div().w(px(72.)).child(Input::new(&self.el_radius_input))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Label::new("ALT").text_xs())
+                            .child(div().w(px(180.)).child(Input::new(&self.el_alt_input))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Label::new("裁剪").text_xs())
+                    .child(div().w(px(220.)).child(Input::new(&self.el_crop_input)))
+                    .child(
+                        Button::new("img-crop-clear")
+                            .outline()
+                            .small()
+                            .label("清除")
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_image_crop("0 0 0 0".into(), cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("img-lock")
+                            .when(self.lock_aspect, |b| b.primary())
+                            .when(!self.lock_aspect, |b| b.outline())
+                            .small()
+                            .label(if self.lock_aspect { "锁定比例：开" } else { "锁定比例：关" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.lock_aspect = !this.lock_aspect;
+                                this.status = if this.lock_aspect {
+                                    "已开启锁定比例（改 W 自动联动 H）".into()
+                                } else {
+                                    "已关闭锁定比例（W / H 各自独立）".into()
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("img-replace")
+                            .outline()
+                            .small()
+                            .label("替换…")
+                            .on_click(cx.listener(|this, _, window, cx| this.replace_image(window, cx))),
+                    )
+                    .child(
+                        Button::new("img-reset-aspect")
+                            .outline()
+                            .small()
+                            .label("还原比例")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_image_aspect(window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("img-fit-canvas")
+                            .outline()
+                            .small()
+                            .label("适应画布")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.image_fit_canvas(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("img-cover-canvas")
+                            .outline()
+                            .small()
+                            .label("填充画布")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.image_fit_canvas(true, window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    /// 图片：替换文件（保留 frame / fit / radius / alt）
+    fn replace_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("替换图片".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            this.update_in(cx, |app, _window, cx| {
+                let Ok(Ok(Some(paths))) = picked else { return };
+                let Some(p) = paths.into_iter().next() else { return };
+                let Some(id) = app.selected.clone() else { return };
+                match image::import_image(&mut app.deck, &p) {
+                    Ok(img) => {
+                        let nat = if img.w > 0.0 && img.h > 0.0 {
+                            vec![img.w, img.h]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut changed = false;
+                        if let Some(el) = app.selected_element_mut() {
+                            if let model::Props::Image { src, nat: n, .. } = &mut el.props {
+                                *src = img.src.clone();
+                                *n = nat;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            app.dirty = true;
+                            app.status = format!("{id}：图片已替换（{}）", image::short_src(&img.src)).into();
+                            app.push_preview(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.status = format!("替换失败：{e}").into();
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 图片：适应画布（contain，90% 居中）/ 填充画布（cover，铺满整页）
+    fn image_fit_canvas(&mut self, cover: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        let (cw, ch) = (self.deck.meta.w, self.deck.meta.h);
+        let mut changed = false;
+        if let Some(el) = self.selected_element_mut() {
+            if let model::Props::Image { fit, nat, .. } = &mut el.props {
+                if cover {
+                    *fit = "cover".into();
+                    el.frame = model::Frame { x: 0.0, y: 0.0, w: cw, h: ch, rot: el.frame.rot };
+                } else {
+                    *fit = "contain".into();
+                    let (nw, nh) = if nat.len() == 2 && nat[0] > 0.0 && nat[1] > 0.0 {
+                        (nat[0], nat[1])
+                    } else {
+                        (el.frame.w.max(1.0), el.frame.h.max(1.0))
+                    };
+                    let k = ((cw * 0.9) / nw).min((ch * 0.9) / nh);
+                    let w = (nw * k).round().max(1.0);
+                    let h = (nh * k).round().max(1.0);
+                    el.frame = model::Frame {
+                        x: ((cw - w) / 2.0).round(),
+                        y: ((ch - h) / 2.0).round(),
+                        w,
+                        h,
+                        rot: el.frame.rot,
+                    };
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.status = format!(
+                "{id}：已{}",
+                if cover { "填充画布（cover）" } else { "适应画布（contain）" }
+            )
+            .into();
+            self.sync_style_input(window, cx);
+            self.push_preview(cx);
+            cx.notify();
+        }
     }
 
     /// 把样式框里的 CSS 应用给预览页，并写进工程（跟着导出走）
@@ -1660,7 +2273,7 @@ impl App {
                 self.selected = None;
                 self.preview_scheme = self.deck.default_scheme();
                 self.dirty = false;
-                self.status = format!("已打开 {}", self.deck_path.display()).into();
+                self.status = open_status(&self.deck, &self.deck_path).into();
                 self.sync_all_inputs(window, cx);
                 self.push_preview(cx);
                 self.set_window_title(window);
@@ -1749,20 +2362,23 @@ impl App {
         self.sync_webview(cx);
     }
 
-    /// 把一份完整 HTML 装进 WebView（临时文件 + file:// 加载；data: URL 太长不可靠）
+    /// 把一份完整 HTML 装进 WebView：写进 `shell_slot`，再由 `hppt://` 自定义协议供页面读取。
     ///
-    /// **文件名带自增编号**：同一个 URL 只差 `#anchor` 时 WebKit 视为「同文档片段导航」，
-    /// 不会重新读文件——那样第二次进预览会继续显示编辑壳。换文件名才能强制整页加载。
+    /// **不能用 `file://` + 临时文件**（wry 0.57 的 macOS IPC 会因此静默失效，见 [`doc_url_for`]）。
     fn load_html_into_webview(&mut self, html: &str, anchor: &str, cx: &mut Context<Self>) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
-        let name = format!("hppt-ide-webview-{}.html", self.preview_gen);
-        let path = std::env::temp_dir().join(name);
-        if let Err(e) = std::fs::write(&path, html) {
-            self.status = format!("写临时文件失败：{e}").into();
-            cx.notify();
-            return;
+        // 内容放进共享槽位，由 `hppt://` 协议处理器取（不再写临时文件：file:// 会让 IPC 静默失效）
+        match self.shell_slot.lock() {
+            Ok(mut g) => *g = html.to_string(),
+            Err(e) => {
+                self.status = format!("装载页面失败：{e}").into();
+                cx.notify();
+                return;
+            }
         }
-        let url = format!("file://{}{anchor}", path.display());
+        // 路径里的自增编号：同一个 URL 只差 `#anchor` 时 WebKit 视为「同文档片段导航」，
+        // 不会重新读内容（以前第二次进预览会继续显示编辑壳），换路径才能强制整页重载。
+        let url = doc_url_for(self.preview_gen, anchor);
         self.webview.update(cx, |view, _| view.load_url(&url));
     }
 
@@ -1958,10 +2574,28 @@ impl App {
             cx.notify();
             return;
         }
+        // 剪掉未被引用的图片资产（改图 / 删元素后不留死重量）；模型变了就算 dirty
+        let pruned = image::prune_assets(&mut self.deck);
+        if pruned > 0 {
+            self.dirty = true;
+        }
         match store::save_deck_to(&self.deck, &self.deck_path) {
             Ok(p) => {
                 self.dirty = false;
-                self.status = format!("已保存 → {}", p.display()).into();
+                let mut msg = format!("已保存 → {}", p.display());
+                if pruned > 0 {
+                    msg.push_str(&format!(" · 已清理 {pruned} 张未引用图片"));
+                }
+                // 体积提示（> 20MB：基本来自图片）
+                if let Ok(md) = std::fs::metadata(&p) {
+                    let mb = md.len() as f64 / 1024.0 / 1024.0;
+                    if mb > 20.0 {
+                        msg.push_str(&format!(
+                            " · 工程 {mb:.1} MB，主要来自图片（建议降采样；上限：单张 5MB / 单页 12MB）"
+                        ));
+                    }
+                }
+                self.status = msg.into();
             }
             Err(e) => self.status = format!("保存失败：{e}").into(),
         }
@@ -2987,9 +3621,17 @@ impl App {
                     .find(|(i, _, _)| *i == mode)
                     .map(|(_, l, _)| l)
                     .unwrap_or_else(|| mode.clone());
-                self.status =
-                    format!("已导出 → {}（{} KB，方案：{label}）", p.display(), html.len() / 1024)
-                        .into();
+                let kb = html.len() / 1024;
+                let mut msg = format!("已导出 → {}（{} KB，方案：{label}）", p.display(), kb);
+                if kb > 10 * 1024 {
+                    let imgs: usize = self.deck.assets.len();
+                    msg.push_str(&format!(
+                        " · 导出件 {:.1} MB（{} 张图片占大头），建议降采样后重新导出",
+                        kb as f64 / 1024.0,
+                        imgs
+                    ));
+                }
+                self.status = msg.into();
             }
             Err(e) => self.status = format!("导出失败：{e}").into(),
         }
@@ -4166,6 +4808,15 @@ impl App {
                             .icon(IconName::Plus)
                             .label("矩形")
                             .on_click(cx.listener(|this, _, _, cx| this.add_element("shape", cx))),
+                    )
+                    .child(
+                        Button::new("add-image")
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label("图片")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_image_element(window, cx)
+                            })),
                     ),
             )
     }
@@ -4431,6 +5082,9 @@ impl App {
                     model::Props::Table { rows, header, .. } => {
                         format!("table · {} 行 × {} 列", rows.len(), header.len().max(1))
                     }
+                    model::Props::Image { src, fit, .. } => {
+                        format!("image · {} · {fit}", image::short_src(src))
+                    }
                 },
             )
         });
@@ -4476,11 +5130,13 @@ impl App {
                 model::Props::Text { .. } => "text",
                 model::Props::Shape { .. } => "shape",
                 model::Props::Table { .. } => "table",
+                model::Props::Image { .. } => "image",
             };
             (
                 e.id.clone(),
                 kind,
                 matches!(e.props, model::Props::Text { .. }),
+                matches!(e.props, model::Props::Image { .. }),
             )
         });
 
@@ -4492,7 +5148,7 @@ impl App {
                         .text_color(cx.theme().muted_foreground),
                 )
                 .into_any_element(),
-            Some((id, kind, is_text)) => {
+            Some((id, kind, is_text, is_image)) => {
                 let mut col = v_flex().w_full().gap_1().child(
                     Label::new(format!("选中元素：{id} · {kind}")).text_sm(),
                 );
@@ -4522,6 +5178,9 @@ impl App {
                         .child(field("W", &self.el_w_input))
                         .child(field("H", &self.el_h_input)),
                 );
+                if is_image {
+                    col = col.child(self.render_image_block(cx));
+                }
                 col.into_any_element()
             }
         };
@@ -4536,6 +5195,66 @@ impl App {
             .border_t_1()
             .border_color(cx.theme().border)
             .child(el_block)
+            // 选中元素的增删与层级：以前只在已下线的 render_inspector 里有，活面板补上
+            // （否则在 ② 里根本没法删元素 —— 图片/文字/形状都不行；画布里也能按 Delete）
+            .when(self.selected.is_some(), |d| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("console-del-el")
+                                .outline()
+                                .small()
+                                .label("删除元素")
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                        )
+                        .child(
+                            Button::new("console-el-up")
+                                .outline()
+                                .small()
+                                .label("上移一层")
+                                .on_click(cx.listener(|this, _, _, cx| this.move_selected(1, cx))),
+                        )
+                        .child(
+                            Button::new("console-el-down")
+                                .outline()
+                                .small()
+                                .label("下移一层")
+                                .on_click(cx.listener(|this, _, _, cx| this.move_selected(-1, cx))),
+                        ),
+                )
+            })
+            // 加元素（活的下方面板里的入口；工具栏 `＋元素 ▾` 也有一份）
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Label::new("加元素").text_xs())
+                    .child(
+                        Button::new("console-add-text")
+                            .outline()
+                            .small()
+                            .label("文本")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_element("text", cx))),
+                    )
+                    .child(
+                        Button::new("console-add-shape")
+                            .outline()
+                            .small()
+                            .label("矩形")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_element("shape", cx))),
+                    )
+                    .child(
+                        Button::new("console-add-image")
+                            .outline()
+                            .small()
+                            .label("图片…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_image_element(window, cx)
+                            })),
+                    ),
+            )
             .child(Label::new("样式 / 脚本").text_sm())
             .child(
                 h_flex()
@@ -4645,6 +5364,9 @@ impl Render for App {
             }))
             .on_action(cx.listener(|this, _: &AddTextElement, _, cx| this.add_element("text", cx)))
             .on_action(cx.listener(|this, _: &AddShapeElement, _, cx| this.add_element("shape", cx)))
+            .on_action(cx.listener(|this, _: &AddImageElement, window, cx| {
+                this.add_image_element(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &NewDeck, window, cx| {
                 this.new_deck_action(window, cx)
             }))
@@ -4840,15 +5562,16 @@ impl App {
                             false,
                         )
                         .menu_with_disabled("形状", Box::new(AddShapeElement), false)
+                        .menu_with_disabled("图片…", Box::new(AddImageElement), false)
                     },
                 ),
             )
             .child(div().flex_1())
             .child(
                 Label::new(if selected {
-                    "选中元素可直接在画布上拖动 / 缩放"
+                    "选中元素可拖动 / 缩放手柄 / Delete 删除"
                 } else {
-                    "点画布里的元素 → 可拖动 / 缩放"
+                    "点画布里的元素 → 可拖动 / 缩放 / Delete 删除"
                 })
                 .text_xs()
                 .text_color(cx.theme().muted_foreground),
@@ -5177,6 +5900,15 @@ fn element_brief(deck: &Deck, id: &str) -> String {
             fmt_num(el.frame.h)
         ),
         model::Props::Table { rows, .. } => format!("table {}行×{}列", rows.len(), rows.first().map(|r| r.len()).unwrap_or(0)),
+        // 图片：只给短标签 + 模式 + 原始尺寸（**绝不把 base64 写进上下文**）
+        model::Props::Image { src, fit, nat, .. } => {
+            let nat_txt = if nat.len() == 2 {
+                format!(" nat={}×{}", fmt_num(nat[0]), fmt_num(nat[1]))
+            } else {
+                String::new()
+            };
+            format!("image src={} fit={fit}{nat_txt}", image::short_src(src))
+        }
     }
 }
 
@@ -5379,6 +6111,10 @@ const OPS_GUIDE: &str = r###"【改稿协议】
 - {"op":"add_element","slide":"s1","type":"table","x":96,"y":560,"w":560,"h":180,"table":{"header":["A","B"],"rows":[["1","2"]]}}  表格
 - {"op":"add_element","slide":"s1","type":"text","x":96,"y":600,"w":400,"h":60,"text":"新文本","size":28,"weight":400,"color":"var(--fg)","align":"left","classes":["card"],"step":1,"action":{"type":"focus"}}
 - {"op":"add_element","slide":"s1","type":"shape","x":96,"y":600,"w":200,"h":80,"fill":"var(--accent)","radius":12}
+- {"op":"set_element","id":"s1-x3","fit":"cover","radius":12,"alt":"架构图","pos":"50% 30%"}  图片属性（fit: contain|cover|fill）
+- {"op":"set_element","id":"s2-x1","src":"asset:9f2c1a4b7d0e5f38"}  把已有图片挂到另一个元素（src 只能引用【可用图片】里的哈希）
+- {"op":"add_element","slide":"s1","type":"image","src":"asset:9f2c1a4b7d0e5f38","x":600,"y":200,"w":420,"h":280,"alt":"架构图","fit":"contain"}  图片
+  ⚠️ 图片字节是用户导入的：**不能新建图片、不能输出 base64、不能写路径或 URL**（只能引用【可用图片】段里的 asset:<hash>）
 - {"op":"set_slide","slide":"s1","name":"标题","notes":"备注","type":"content","stepMode":"reveal","spotlight":true}
 - {"op":"set_slide","slide":"s2","layout":"title"}  换版式（title/content/closing；会重建元素，只保留标题/正文）
 - {"op":"set_slide","slide":"s3","index":1}  调页序（目标页码，1 起）
@@ -5637,6 +6373,69 @@ fn apply_ops(deck: &mut Deck, current: usize, ops: &[serde_json::Value]) -> (usi
 }
 
 /// 应用单个 op（失败就报错，调用方跳过它继续）
+
+/// 裁剪输入 → `style.clip-path` 的值
+///
+/// 接受 `上 右 下 左`（1–4 个数，单位 %，0–45）；全 0 → `None`（清除裁剪）。
+/// 解析失败返回 `None` 会与「清除」撞车，所以这里用 `Result` 味道的双层 Option：
+/// 外层 `None` = 输入非法，内层 `None` = 合法但没有裁剪。
+fn crop_inset_value(raw: &str) -> Option<Option<String>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Some(None);
+    }
+    let nums: Vec<f32> = t
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '%')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>())
+        .collect::<Result<Vec<f32>, _>>()
+        .ok()?;
+    if nums.is_empty() || nums.len() > 4 {
+        return None;
+    }
+    if nums.iter().any(|v| !(0.0..=45.0).contains(v)) {
+        return None;
+    }
+    // 1 个数 = 四边相同；2 = 上下/左右；3 = 上/左右/下；4 = 上右下左（与 CSS 一致）
+    let (top, right, bottom, left) = match nums.len() {
+        1 => (nums[0], nums[0], nums[0], nums[0]),
+        2 => (nums[0], nums[1], nums[0], nums[1]),
+        3 => (nums[0], nums[1], nums[2], nums[1]),
+        _ => (nums[0], nums[1], nums[2], nums[3]),
+    };
+    if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
+        return Some(None);
+    }
+    let f = |v: f32| -> String {
+        if v.fract() == 0.0 {
+            format!("{}%", v as i64)
+        } else {
+            format!("{v}%")
+        }
+    };
+    Some(Some(format!(
+        "inset({} {} {} {})",
+        f(top),
+        f(right),
+        f(bottom),
+        f(left)
+    )))
+}
+
+/// `inset(0% 10% 0% 10%)` → `0 10 0 10`（回填输入框用）；不是 inset 就原样返回
+fn crop_text_of_inset(v: &str) -> String {
+    let t = v.trim();
+    if let Some(inner) = t.strip_prefix("inset(").and_then(|r| r.strip_suffix(')')) {
+        return inner
+            .split_whitespace()
+            .filter_map(|s| s.trim_end_matches('%').parse::<f32>().ok())
+            .map(|v| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    t.to_string()
+}
+
 fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Result<(), String> {
     let kind = req_str(op, "op")?;
     match kind.as_str() {
@@ -5677,6 +6476,27 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                         keep.push(name);
                     }
                     Some(keep)
+                }
+            };
+            // 图片 src：AI 只能引用已存在于 deck.assets 的 `asset:<hash>`（不能造 base64 / 路径 / URL）
+            let img_src: Option<String> = match op.get("src") {
+                None => None,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or(" src 必须是字符串（asset:<16位hex>）")?
+                        .trim()
+                        .to_string();
+                    let ok = s
+                        .strip_prefix("asset:")
+                        .map(|k| model::valid_asset_key(k) && deck.assets.contains_key(k))
+                        .unwrap_or(false);
+                    if !ok {
+                        return Err(format!(
+                            " src={s:?} 必须是 deck.assets 里已有的 asset:<hash>（不能新建图片、不能写 base64/路径/URL）"
+                        ));
+                    }
+                    Some(s)
                 }
             };
             let action: Option<Option<model::Action>> = match op.get("action") {
@@ -5911,6 +6731,9 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                 .any(|k| op.get(*k).is_some());
             let want_shape = ["fill", "radius"].iter().any(|k| op.get(*k).is_some());
             let want_table = op.get("table").is_some();
+            let want_image = ["src", "fit", "pos", "alt"]
+                .iter()
+                .any(|k| op.get(*k).is_some());
             match &mut el.props {
                 model::Props::Text {
                     text,
@@ -5956,8 +6779,8 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                     }
                 }
                 model::Props::Shape { fill, radius } => {
-                    if want_text || want_table {
-                        return Err(format!(" {id} 是方框元素，不能用 text/size/table"));
+                    if want_text || want_table || want_image {
+                        return Err(format!(" {id} 是方框元素，不能用 text/table/图片属性"));
                     }
                     if let Some(v) = jstr(op, "fill") {
                         if !model::valid_fill(&v) {
@@ -5976,14 +6799,63 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                         touched += 1;
                     }
                 }
+                model::Props::Image {
+                    src,
+                    alt,
+                    fit,
+                    radius,
+                    pos,
+                    nat: _,
+                } => {
+                    // 注意：`radius` 图片也有，所以这里不能拿 `want_shape` 当判据（只认 fill/text/table）
+                    if want_text || want_table || op.get("fill").is_some() {
+                        return Err(format!(
+                            " {id} 是图片元素，不能用 text/fill/table（图片用 src/fit/pos/alt/radius）"
+                        ));
+                    }
+                    if let Some(v) = img_src {
+                        *src = v;
+                        touched += 1;
+                    }
+                    if let Some(v) = jstr(op, "alt") {
+                        if v.chars().count() > 200 {
+                            return Err(" alt 超过 200 字符".into());
+                        }
+                        *alt = v;
+                        touched += 1;
+                    }
+                    if let Some(v) = jstr(op, "fit") {
+                        if !model::IMG_FITS.contains(&v.as_str()) {
+                            return Err(format!(" fit={v:?} 必须是 contain/cover/fill"));
+                        }
+                        *fit = v;
+                        touched += 1;
+                    }
+                    if let Some(v) = jstr(op, "pos") {
+                        if !model::valid_img_pos(&v) {
+                            return Err(format!(
+                                " pos={v:?} 必须是 1–2 个关键词或「数字+%/px」（如 50% 50%）"
+                            ));
+                        }
+                        *pos = v;
+                        touched += 1;
+                    }
+                    if let Some(v) = jnum(op, "radius") {
+                        if !v.is_finite() || !(0.0..=999.0).contains(&v) {
+                            return Err(format!(" 图片圆角 {v} 超出 0–999"));
+                        }
+                        *radius = v;
+                        touched += 1;
+                    }
+                }
                 model::Props::Table {
                     header,
                     rows,
                     size,
                     stripe,
                 } => {
-                    if jstr(op, "text").is_some() || want_shape {
-                        return Err(format!(" {id} 是表格元素，不能用 text/fill/radius"));
+                    if jstr(op, "text").is_some() || want_shape || want_image {
+                        return Err(format!(" {id} 是表格元素，不能用 text/fill/图片属性"));
                     }
                     let (mut h, mut r) = (header.clone(), rows.clone());
                     let mut tsize = *size;
@@ -6171,16 +7043,45 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                     .ok_or_else(|| format!(" 找不到页 {sid}"))?,
                 None => current,
             };
+            let typ = jstr(op, "type").unwrap_or_else(|| "text".into());
+            // 图片：先查表（要读 deck.assets）再借 slide，避开可变借用冲突；
+            // AI 只能引用已存在的资产，**不能凭空造图**
+            let img_seed: Option<(String, String)> = if typ == "image" {
+                let s = jstr(op, "src").ok_or(" type=image 必须给 src（asset:<hash>）")?;
+                let key = s
+                    .trim()
+                    .strip_prefix("asset:")
+                    .filter(|k| model::valid_asset_key(k) && deck.assets.contains_key(*k))
+                    .ok_or_else(|| {
+                        format!(
+                            " src={s:?} 必须是 deck.assets 里已有的 asset:<hash>（不能新建图片）"
+                        )
+                    })?
+                    .to_string();
+                let alt = jstr(op, "alt").unwrap_or_default();
+                Some((format!("asset:{key}"), alt))
+            } else {
+                None
+            };
+            let (canvas_w, canvas_h) = (deck.meta.w, deck.meta.h);
             let slide = deck
                 .slides
                 .get_mut(idx)
                 .ok_or(" 当前没有这个 Slide")?;
-            let typ = jstr(op, "type").unwrap_or_else(|| "text".into());
             let new_id = match typ.as_str() {
                 "text" => slide.add_text(),
                 "shape" => slide.add_shape(),
                 "table" => slide.add_table(),
-                other => return Err(format!(" 不支持的 type {other}（只支持 text / shape / table）")),
+                "image" => {
+                    // `nat` 不进 ops（AI 不该算像素）：留空，等比信息由 w/h 表达
+                    let (src, alt) = img_seed.unwrap_or_default();
+                    slide.add_image(src, alt, Vec::new(), canvas_w, canvas_h)
+                }
+                other => {
+                    return Err(format!(
+                        " 不支持的 type {other}（只支持 text / shape / table / image）"
+                    ));
+                }
             };
             let el = slide
                 .elements
@@ -6230,6 +7131,51 @@ fn apply_one_op(deck: &mut Deck, current: usize, op: &serde_json::Value) -> Resu
                     }
                     if let Some(v) = jnum(op, "radius") {
                         *radius = v;
+                    }
+                }
+                model::Props::Image {
+                    src,
+                    alt,
+                    fit,
+                    radius,
+                    pos,
+                    nat,
+                } => {
+                    // src 已在上面查表校验过（`new_id` 分支里），这里只补可选属性
+                    let _ = src;
+                    if let Some(v) = jstr(op, "alt") {
+                        *alt = v;
+                    }
+                    if let Some(v) = jstr(op, "fit") {
+                        if !model::IMG_FITS.contains(&v.as_str()) {
+                            return Err(format!(" fit={v:?} 必须是 contain/cover/fill"));
+                        }
+                        *fit = v;
+                    }
+                    if let Some(v) = jstr(op, "pos") {
+                        if !model::valid_img_pos(&v) {
+                            return Err(format!(" pos={v:?} 不合法"));
+                        }
+                        *pos = v;
+                    }
+                    if let Some(v) = jnum(op, "radius") {
+                        if !(0.0..=999.0).contains(&v) {
+                            return Err(format!(" 图片圆角 {v} 超出 0–999"));
+                        }
+                        *radius = v;
+                    }
+                    if let Some(v) = op.get("nat") {
+                        let arr = v.as_array().ok_or(" nat 必须是 [w,h] 或 null")?;
+                        let mut nn = Vec::new();
+                        for x in arr {
+                            nn.push(x.as_f64().ok_or(" nat 里必须是数字")? as f32);
+                        }
+                        if !nn.is_empty()
+                            && (nn.len() != 2 || nn[0] <= 0.0 || nn[1] <= 0.0)
+                        {
+                            return Err(" nat 必须是空数组或两个正数 [w,h]".into());
+                        }
+                        *nat = nn;
                     }
                 }
                 model::Props::Table {
@@ -7326,6 +8272,94 @@ fn theme_chat_context(deck: &Deck, scheme_id: &str) -> String {
     out
 }
 
+/// 上下文里是否真的夹了 base64 图片数据（而不是 schema 里那句 `base64,.+$` 的文字）
+///
+/// 判据：`base64,` 后面跟 ≥ 200 个 base64 字符。真实的图片 data URI 动辄几 KB，
+/// schema 的 pattern 示例后面是 `.` `+` `$` —— 不会被误判。
+fn contains_long_base64(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while let Some(pos) = s[i..].find("base64,") {
+        let start = i + pos + "base64,".len();
+        let run = b[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'+' || **c == b'/' || **c == b'=')
+            .count();
+        if run >= 200 {
+            return true;
+        }
+        i = start;
+    }
+    false
+}
+
+/// 元素 → 写进上下文的 JSON：**图片的 data URI 会换成短标记**
+///
+/// Q3 允许 `src` 直接写 `data:image/…`，但那样一行就是几 MB —— 喂模型前必须剔掉 base64。
+/// `asset:<hash>` 本身就是短字符串，原样保留（模型要靠它引用图片）。
+fn element_json_for_context(el: &model::Element) -> String {
+    let mut safe = el.clone();
+    if let model::Props::Image { src, .. } = &mut safe.props {
+        let s = src.trim();
+        if s.starts_with("data:image/") {
+            *src = format!("data:inline（{} KB，已从上下文剔除）", s.len() * 3 / 4 / 1024);
+        }
+    }
+    serde_json::to_string(&safe)
+        .map(|j| minify_json(&j))
+        .unwrap_or_else(|e| format!("（序列化失败：{e}）"))
+}
+
+
+/// 重新装页面时用的 URL（自定义协议 `hppt://`，内容由协议处理器从 `App::shell_slot` 取）
+///
+/// **为什么不用 `file://`**：wry 0.57 在 macOS 上把「页面 URL」当作 IPC `Request` 的 URI，
+/// 而 `http::Uri` 解析 `file:///…` 会失败（`invalid format`）→ `Request::builder().uri()`
+/// 出错 → `ipc_handler` 一次都不会被调到。页面照样能画、`window.__ide` 也在，但
+/// `select` / `frame` 消息全丢 —— 表现就是「③ 预览回到 ② 工程后，图片/卡片都拖不动、
+/// 改不了大小」。自定义协议的 URL 是合法 URI，IPC 就通了。
+/// 路径里带自增编号：同一个 URL 只差 `#anchor` 时 WebKit 会当成「同文档片段导航」不重载。
+fn doc_url_for(n: u32, anchor: &str) -> String {
+    format!("hppt://app/doc/{n}.html{anchor}")
+}
+
+/// 打开工程后的状态栏文案：路径 + 内联图片数量/体积 + 单页超预算提醒
+fn open_status(deck: &Deck, path: &std::path::Path) -> String {
+    let mut msg = format!("已打开 {}", path.display());
+    if !deck.assets.is_empty() {
+        let kb: usize = deck.assets.values().map(|v| v.len() * 3 / 4).sum::<usize>() / 1024;
+        msg.push_str(&format!(" · 内联图片 {} 张 / {} KB", deck.assets.len(), kb));
+    }
+    let over: Vec<String> = deck
+        .slides
+        .iter()
+        .filter(|s| {
+            let n: usize = s
+                .elements
+                .iter()
+                .filter_map(|e| match &e.props {
+                    model::Props::Image { src, .. } => Some(src.trim()),
+                    _ => None,
+                })
+                .map(|src| match src.strip_prefix("asset:") {
+                    Some(k) => deck.assets.get(k).map(|v| v.len()).unwrap_or(0),
+                    None if src.starts_with("data:image/") => src.len(),
+                    _ => 0,
+                })
+                .sum();
+            n > model::IMG_PAGE_BUDGET
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    if !over.is_empty() {
+        msg.push_str(&format!(
+            " · ⚠️ {} 页图片超 12MB 预算，超出部分会渲染成占位框",
+            over.join("/")
+        ));
+    }
+    msg
+}
+
 fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String], prompt: &str, scheme_id: &str) -> String {
     let mut out = String::new();
     // 顺序固定：主题约束（系统级硬约束）→ 通用美化提示词 → Schema → 工程数据 → ops 协议
@@ -7369,11 +8403,65 @@ fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String], prompt: &
         out.push_str("── slides（全部页面，含元素 frame / props / style / step / classes / action）──\n");
         for (i, s) in deck.slides.iter().enumerate() {
             let mark = if i == current { "  ← 当前页" } else { "" };
-            let json = serde_json::to_string(s)
-                .map(|j| minify_json(&j))
-                .unwrap_or_else(|e| format!("（序列化失败：{e}）"));
-            out.push_str(&format!("Slide {} / id={} / layout={}{}\n{}", i + 1, s.id, s.layout, mark, json));
+            // **逐元素序列化**：图片的 data URI 在这里被换掉（不能直接 to_string(s)）
+            let mut parts: Vec<String> = Vec::new();
+            for el in &s.elements {
+                parts.push(element_json_for_context(el));
+            }
+            let mut head = serde_json::json!({
+                "id": s.id,
+                "layout": s.layout,
+                "type": s.kind,
+                "name": s.name,
+                "stepMode": s.step_mode,
+                "spotlight": s.spotlight,
+                "notes": s.notes,
+            });
+            if let Some(o) = head.as_object_mut() {
+                o.insert("elements".into(), serde_json::json!([]));
+            }
+            let mut head_txt = minify_json(&head.to_string());
+            // 把 elements 空数组换成真实元素数组（每个元素已是干净 JSON）
+            head_txt = head_txt.replace(
+                "\"elements\":[]",
+                &format!("\"elements\":[{}]", parts.join(",")),
+            );
+            out.push_str(&format!("Slide {} / id={} / layout={}{}\n{}", i + 1, s.id, s.layout, mark, head_txt));
             out.push('\n');
+        }
+    }
+
+    // 可用图片（**只列 hash / 类型 / 尺寸 / 大小，绝不列 base64**）：
+    // 这是「过滤掉 base64」的结构性做法 —— 整张 `deck.assets` 表不遍历、不序列化。
+    if !deck.assets.is_empty() {
+        out.push_str("\n── 可用图片（ops 里只能用这些 asset:<hash>，不能新建图片 / 不能写 base64 / 不能写路径或 URL）──\n");
+        let mut used: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+        for s in &deck.slides {
+            for el in &s.elements {
+                if let model::Props::Image { src, .. } = &el.props {
+                    if let Some(k) = src.trim().strip_prefix("asset:") {
+                        used.entry(k).or_default().push(&el.id);
+                    }
+                }
+            }
+        }
+        for (i, (key, uri)) in deck.assets.iter().enumerate() {
+            if i >= 30 {
+                out.push_str(&format!("…（共 {} 张，只列前 30 条）\n", deck.assets.len()));
+                break;
+            }
+            let mime = uri
+                .strip_prefix("data:image/")
+                .and_then(|r| r.split(';').next())
+                .unwrap_or("?");
+            let kb = uri.len() * 3 / 4 / 1024;
+            let who = used
+                .get(key.as_str())
+                .map(|v| v.join(", "))
+                .unwrap_or_else(|| "未被引用".into());
+            out.push_str(&format!(
+                "- asset:{key}  image/{mime}  {kb} KB  用于: {who}\n"
+            ));
         }
     }
 
@@ -7382,9 +8470,7 @@ fn build_chat_context(deck: &Deck, current: usize, ctx_ids: &[String], prompt: &
         for idd in ctx_ids {
             match find_element(deck, idd) {
                 Some((si, slide, el)) => {
-                    let json = serde_json::to_string(el)
-                        .map(|j| minify_json(&j))
-                        .unwrap_or_else(|e| format!("（序列化失败：{e}）"));
+                    let json = element_json_for_context(el);
                     out.push_str(&format!(
                         "Slide {} / id={} / 元素={}\n{}\n",
                         si + 1,
@@ -7421,10 +8507,16 @@ fn build_messages(
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let mut sys = cfg.system_prompt.trim().to_string();
     if let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) {
-        if !sys.is_empty() {
-            sys.push_str("\n\n");
+        // 兜底自检（正常路径不该触发）：上下文里一旦出现 base64 就从这里剔掉，
+        // 否则一张 5MB 图的 data URI 会把 160k 上限的上下文直接撞爆。
+        if contains_long_base64(ctx) {
+            sys.push_str("[上下文已剔除：含 base64 图片数据]");
+        } else {
+            if !sys.is_empty() {
+                sys.push_str("\n\n");
+            }
+            sys.push_str(ctx);
         }
-        sys.push_str(ctx);
     }
     if !sys.is_empty() {
         messages.push(serde_json::json!({ "role": "system", "content": sys }));
@@ -7570,6 +8662,7 @@ fn main() {
             KeyBinding::new("cmd-alt-left", PrevSlide, None),
             KeyBinding::new("cmd-alt-right", NextSlide, None),
             KeyBinding::new("cmd-shift-p", TogglePreview, None),
+            KeyBinding::new("cmd-shift-i", AddImageElement, None),
             KeyBinding::new("cmd-z", Undo, None),
             KeyBinding::new("cmd-shift-z", Redo, None),
         ]);
@@ -8584,5 +9677,212 @@ mod ops_tests {
             crate::version_line(),
             format!("v{} · Schema v{}", crate::APP_VERSION, sv)
         );
+    }
+
+    // ───────────────────────── 图片（ops + 上下文） ─────────────────────────
+
+    /// 造一份带 1 张图片（asset 表里有字节）的 deck
+    fn deck_with_image_asset() -> Deck {
+        let mut d = model::new_deck();
+        d.assets.insert(
+            "9f2c1a4b7d0e5f38".into(),
+            std::sync::Arc::from(format!("data:image/png;base64,{}", "A".repeat(4_000_000))),
+        );
+        let cw = d.meta.w;
+        let ch = d.meta.h;
+        d.slides[1].add_image(
+            "asset:9f2c1a4b7d0e5f38".into(),
+            "架构图".into(),
+            vec![1600.0, 900.0],
+            cw,
+            ch,
+        );
+        d
+    }
+
+    #[test]
+    fn image_ops_only_reference_existing_assets() {
+        let mut d = deck_with_image_asset();
+        let img_id = d.slides[1]
+            .elements
+            .iter()
+            .find(|e| matches!(e.props, model::Props::Image { .. }))
+            .map(|e| e.id.clone())
+            .unwrap();
+
+        // 改图片属性：合法
+        let ops = serde_json::json!([
+            {"op":"set_element","id":img_id,"fit":"cover","radius":16,"alt":"新说明","pos":"50% 30%"}
+        ]);
+        let (_, notice, _) = crate::apply_reply_ops(&mut d, 1, &format!("```json\n{}\n```", serde_json::json!({"ops": ops})));
+        let nt = notice.unwrap_or_default();
+        assert!(!nt.contains("未应用"), "{nt}");
+        let el = d.slides[1].elements.iter().find(|e| e.id == img_id).unwrap();
+        match &el.props {
+            model::Props::Image { fit, radius, alt, pos, .. } => {
+                assert_eq!(fit, "cover");
+                assert_eq!(*radius, 16.0);
+                assert_eq!(alt, "新说明");
+                assert_eq!(pos, "50% 30%");
+            }
+            _ => panic!("元素类型被改了"),
+        }
+
+        // 悬空 hash 被拒（进 skipped）
+        let bad = serde_json::json!([{"op":"set_element","id":img_id,"src":"asset:0000000000000000"}]);
+        let (_, notice, _) = crate::apply_reply_ops(&mut d, 1, &format!("```json\n{}\n```", serde_json::json!({"ops": bad})));
+        let nt = notice.unwrap_or_default();
+        assert!(nt.contains("未应用"), "{nt}");
+
+        // 造 base64 / 写路径都不行
+        for src in [
+            "data:image/png;base64,QUJD",
+            "assets/x.png",
+            "https://example.com/a.png",
+        ] {
+            let bad = serde_json::json!([{"op":"set_element","id":img_id,"src":src}]);
+            let (_, notice, _) = crate::apply_reply_ops(&mut d, 1, &format!("```json\n{}\n```", serde_json::json!({"ops": bad})));
+            assert!(notice.is_some(), "src={src} 竟然被收下了");
+        }
+
+        // add_element type=image：引用存在的 hash → 成功；不存在的 → 被拒
+        let ok_op = serde_json::json!([{"op":"add_element","slide":"s2","type":"image",
+            "src":"asset:9f2c1a4b7d0e5f38","x":600,"y":200,"w":420,"h":280}]);
+        let n_before = d.slides[1].elements.len();
+        let (_, notice, _) = crate::apply_reply_ops(&mut d, 1, &format!("```json\n{}\n```", serde_json::json!({"ops": ok_op})));
+        let nt2 = notice.unwrap_or_default();
+        assert!(!nt2.contains("未应用"), "{nt2}");
+        assert_eq!(d.slides[1].elements.len(), n_before + 1);
+        let added = d.slides[1].elements.last().unwrap();
+        match &added.props {
+            model::Props::Image { src, .. } => assert_eq!(src, "asset:9f2c1a4b7d0e5f38"),
+            _ => panic!("不是图片元素"),
+        }
+
+        let bad_op = serde_json::json!([{"op":"add_element","slide":"s2","type":"image",
+            "src":"asset:ffffffffffffffff","x":0,"y":0,"w":100,"h":100}]);
+        let n_now = d.slides[1].elements.len();
+        let (_, notice, _) = crate::apply_reply_ops(&mut d, 1, &format!("```json\n{}\n```", serde_json::json!({"ops": bad_op})));
+        assert!(notice.is_some());
+        assert_eq!(d.slides[1].elements.len(), n_now, "悬空图片不该被加进去");
+    }
+
+    #[test]
+    fn chat_context_never_leaks_base64() {
+        let mut d = deck_with_image_asset();
+        // 再把一张 data: 形态的图（Q3）挂在另一页 —— 这一路最容易漏
+        let cw = d.meta.w;
+        let ch = d.meta.h;
+        d.slides[2].add_image(
+            format!("data:image/png;base64,{}", "B".repeat(3_000_000)),
+            "内联图".into(),
+            vec![100.0, 100.0],
+            cw,
+            ch,
+        );
+        let ctx = crate::build_chat_context(&d, 1, &[], "", &d.default_scheme());
+        assert!(ctx.len() < 200_000, "上下文 {} 字符（应该只有几 k）", ctx.len());
+        assert!(
+            !crate::contains_long_base64(&ctx),
+            "上下文里出现了 base64 图片数据（会撞爆 160k 上限）"
+        );
+        // 图片元素还是要能看见：asset:<hash> + fit + nat
+        assert!(ctx.contains("asset:9f2c1a4b7d0e5f38"), "引用丢了");
+        assert!(ctx.contains("fit=contain") || ctx.contains("\"fit\":\"contain\""));
+        // 【可用图片】段：只列 hash / 类型 / 大小
+        assert!(ctx.contains("【") || ctx.contains("可用图片"), "没有可用图片段");
+        assert!(ctx.contains("image/png"), "没有列出图片类型");
+        // data: 形态的元素在上下文里被换成短标记
+        assert!(ctx.contains("已从上下文剔除"), "data: 形态没有被替换成短标记");
+
+        // build_messages 的兜底自检：哪怕上下文里真有 base64，也不会进 system 消息
+        let cfg = crate::store::AiConfig::default();
+        let blob = format!("前缀 data:image/png;base64,{}", "A".repeat(500));
+        let msgs = crate::build_messages(&cfg, Some(&blob), &[]);
+        let sys = msgs[0]["content"].as_str().unwrap_or("");
+        assert!(!sys.contains("AAAAAAAAAA"), "兜底自检没拦住：{}", &sys[..200.min(sys.len())]);
+        assert!(sys.contains("已剔除"), "{sys}");
+        // 普通文本（含 schema 里那句 `base64,.+$` 示例）不该被误杀
+        let msgs2 = crate::build_messages(&cfg, Some("schema: ^data:image/png;base64,.+$"), &[]);
+        let sys2 = msgs2[0]["content"].as_str().unwrap_or("");
+        assert!(sys2.contains("schema:"), "误杀了正常上下文");
+    }
+
+    #[test]
+    fn crop_inset_value_parses_and_clears() {
+        assert_eq!(crate::crop_inset_value("0 0 0 0"), Some(None));
+        assert_eq!(crate::crop_inset_value(""), Some(None));
+        assert_eq!(
+            crate::crop_inset_value("0 10 0 10"),
+            Some(Some("inset(0% 10% 0% 10%)".into()))
+        );
+        // 1 / 2 / 3 个数的 CSS 简写
+        assert_eq!(crate::crop_inset_value("5"), Some(Some("inset(5% 5% 5% 5%)".into())));
+        assert_eq!(
+            crate::crop_inset_value("5, 10"),
+            Some(Some("inset(5% 10% 5% 10%)".into()))
+        );
+        assert_eq!(
+            crate::crop_inset_value("1 2 3"),
+            Some(Some("inset(1% 2% 3% 2%)".into()))
+        );
+        // 非法：负数 / 超 45 / 非数字 / 太多
+        assert_eq!(crate::crop_inset_value("-1 0 0 0"), None);
+        assert_eq!(crate::crop_inset_value("50 0 0 0"), None);
+        assert_eq!(crate::crop_inset_value("a b"), None);
+        assert_eq!(crate::crop_inset_value("1 2 3 4 5"), None);
+        // 裁剪写进 style.clip-path，值必须在样式白名单校验里过得了
+        assert!(model::valid_style_key("clip-path"));
+        assert!(model::valid_style_value("inset(0% 10% 0% 10%)"));
+        // 回填
+        assert_eq!(crate::crop_text_of_inset("inset(0% 10% 0% 12.5%)"), "0 10 0 12.5");
+        assert_eq!(crate::crop_text_of_inset("circle(50%)"), "circle(50%)");
+    }
+
+    #[test]
+    fn reload_url_must_be_ipc_compatible() {
+        // 回归：③ 预览 → ② 工程 之后必须还能收到 IPC（select / frame）。
+        // wry 0.57 用「页面 URL」当 IPC Request 的 URI，`file://` 会让 http::Uri 解析失败
+        // → ipc_handler 永不触发 → 画布里拖不动、改不了大小。这里同时守两头：
+        let u = crate::doc_url_for(2, "");
+        assert!(u.starts_with("hppt://"), "重载 URL 必须走 hppt:// 自定义协议：{u}");
+        assert!(
+            wry::http::Request::builder().uri(&u).body(()).is_ok(),
+            "http::Uri 认不了这个 URL，IPC 会静默失效：{u}"
+        );
+        assert!(
+            wry::http::Request::builder()
+                .uri(crate::doc_url_for(1, "#1"))
+                .body(())
+                .is_ok(),
+            "带 #anchor 的也要能解析"
+        );
+        // 反向守卫：file:// 必须被 http::Uri 拒（不然这个坑会悄悄回来）
+        assert!(
+            wry::http::Request::builder()
+                .uri("file:///tmp/hppt-ide-webview-1.html")
+                .body(())
+                .is_err(),
+            "如果新版 wry/http 开始接受 file://，这段注释与实现可以重新评估"
+        );
+    }
+
+    #[test]
+    fn deleting_the_only_image_leaves_asset_prunable() {
+        // 删掉元素 → assets 里的字节变成未引用 → prune_assets 能清掉（保存时不带死重量）
+        let mut d = deck_with_image_asset();
+        let before = d.assets.len();
+        assert_eq!(before, 1);
+        let id = d.slides[1]
+            .elements
+            .iter()
+            .find(|e| matches!(e.props, model::Props::Image { .. }))
+            .map(|e| e.id.clone())
+            .unwrap();
+        d.slides[1].elements.retain(|e| e.id != id);
+        assert_eq!(crate::image::prune_assets(&mut d), 1);
+        assert!(d.assets.is_empty());
+        // 校验依旧通过（没有任何悬空引用）
+        assert!(model::validate(&d).is_empty(), "{:?}", model::validate(&d));
     }
 }

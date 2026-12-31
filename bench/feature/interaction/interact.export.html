@@ -53,6 +53,16 @@ html,body{margin:0;padding:0;}
 .el-table thead tr{background:var(--hl-bg,rgba(148,163,184,.10));}
 .el-table tbody tr.odd{background:rgba(148,163,184,.06);}
 .el-table tbody tr:last-child td{border-bottom:0;}
+/* 图片：外层 div 负责几何/圆角/裁剪，img 负责填充；pointer-events:none 让命中落在 .el 上
+   （否则悬停/点击/拖拽的命中测试会被 img 拦住）；-webkit-user-drag:none 避免按住图片
+   触发原生 HTML5 拖拽把编辑器的 mousedown 拖动手势打断。 */
+.el-image{overflow:hidden;}
+/* 动画 SVG（SMIL）内联进 DOM 时要的样式：撑满、不吃鼠标（命中仍落在 .el 上）。
+   !important：SVG 文件自己可能带 style="width:1080px"，不能让它盖掉装框尺寸。 */
+.el-image>svg{width:100%!important;height:100%!important;display:block;pointer-events:none;-webkit-border-radius:inherit;border-radius:inherit;}
+.el-image>img{width:100%;height:100%;display:block;-webkit-border-radius:inherit;border-radius:inherit;object-fit:var(--img-fit,contain);object-position:var(--img-pos,50% 50%);pointer-events:none;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;}
+/* 图片缺失/超预算时的占位框（不崩、不空白） */
+.el-image-miss{display:flex;align-items:center;justify-content:center;border:1px dashed var(--line,rgba(148,163,184,.45));-webkit-border-radius:inherit;border-radius:inherit;color:var(--muted,#94a3b8);font:12px/1.4 var(--font-body,sans-serif);text-align:center;padding:8px;overflow:hidden;}
 html,body{height:100%;overflow:hidden;background:var(--bg,#0b1220);}
 /* 导出件禁止选中文字（点击/拖拽不出现选区高亮） */
 html,body{-webkit-user-select:none;user-select:none;}

@@ -13,8 +13,14 @@ gpui-webview = "1.2.0"
 wry = "0.57.3"
 
 # 工程文件（JSON）
-serde = { version = "1", features = ["derive"] }
+# rc：`Deck.assets` 用 `Arc<str>` 存图片 data URI —— undo 栈每步 clone 整个 Deck，
+# 用 Arc 只加引用计数，不会把几 MB base64 拷 20 份
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+
+# 图片元素：base64（内联 data URI）+ sha2（内容哈希去重）
+base64 = "0.23"
+sha2 = "0.11"
 
 # 页面 → Rust 的 IPC 通道（异步，不用轮询）
 async-channel = "2"
